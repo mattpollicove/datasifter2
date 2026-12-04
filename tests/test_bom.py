@@ -79,6 +79,42 @@ def test_generator_validates_schema_hashes_and_readable_inventory(generator, tmp
     document = (tmp_path / "BOM.md").read_text()
     assert "example.dll" in document
     assert "not proof that those binaries incorporate current source changes" in document
+    cbom = json.loads((tmp_path / "cbom.json").read_text())
+    assert cbom["specVersion"] == "1.6"
+    assets = {c["name"]: c for c in cbom["components"] if c["type"] == "cryptographic-asset"}
+    assert assets["SHA-256"]["cryptoProperties"]["algorithmProperties"]["parameterSetIdentifier"] == (
+        "SHA-256"
+    )
+    assert assets["Transport Layer Security"]["cryptoProperties"]["protocolProperties"]["type"] == (
+        "tls"
+    )
+    cbom_document = (tmp_path / "CBOM.md").read_text()
+    assert "runtime-dependent" in cbom_document
+    assert "private keys" in cbom_document
+
+
+def test_cbom_links_crypto_assets_to_resolved_providers(generator):
+    cbom = generator["create_cbom"]({
+        "metadata": {"component": {"type": "application", "bom-ref": "datasifter:1",
+                                   "name": "datasifter", "version": "1"}},
+        "components": [
+            {"type": "library", "bom-ref": "pkg:pypi/cryptography@1",
+             "name": "cryptography", "version": "1", "purl": "pkg:pypi/cryptography@1"},
+            {"type": "library", "bom-ref": "pkg:pypi/ldap3@2",
+             "name": "ldap3", "version": "2", "purl": "pkg:pypi/ldap3@2"},
+            {"type": "application", "bom-ref": "cpython:3",
+             "name": "CPython", "version": "3"},
+            {"type": "library", "bom-ref": "pkg:pypi/unrelated@1",
+             "name": "unrelated", "version": "1", "purl": "pkg:pypi/unrelated@1"},
+        ],
+    })
+    components = {component["bom-ref"]: component for component in cbom["components"]}
+    assert components["pkg:pypi/cryptography@1"]["version"] == "1"
+    assert components["cpython:3"]["type"] == "platform"
+    dependencies = {item["ref"]: item["dependsOn"] for item in cbom["dependencies"]}
+    assert dependencies["crypto:sha-256"] == ["cpython:3", "pkg:pypi/cryptography@1"]
+    assert dependencies["crypto:tls"] == ["cpython:3", "pkg:pypi/ldap3@2"]
+    assert "pkg:pypi/unrelated@1" not in components
 
 
 def test_packaging_refreshes_bom_after_collecting_files(generator, monkeypatch, tmp_path):

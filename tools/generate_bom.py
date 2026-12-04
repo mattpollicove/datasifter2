@@ -1,4 +1,4 @@
-"""Generate a platform-specific CycloneDX BOM and its Markdown inventory."""
+"""Generate platform-specific CycloneDX SBOM and CBOM inventories."""
 
 from __future__ import annotations
 
@@ -168,6 +168,120 @@ def create_bom(root: Path) -> dict[str, Any]:
     }
 
 
+def create_cbom(bom: dict[str, Any]) -> dict[str, Any]:
+    application = bom["metadata"]["component"]
+    software_components: dict[str, dict[str, Any]] = {}
+    for component in bom["components"]:
+        name = component["name"]
+        if name.casefold() not in {"cpython", "cryptography", "ldap3"}:
+            continue
+        software_component = {
+            key: component[key]
+            for key in ("type", "bom-ref", "name", "version", "purl")
+            if key in component
+        }
+        software_component["properties"] = [{
+            "name": "datasifter:role", "value": "cryptographic-provider",
+        }]
+        if name.casefold() == "cpython":
+            software_component["type"] = "platform"
+        software_components[name.casefold()] = software_component
+
+    assets = [
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "crypto:sha-256",
+            "name": "SHA-256",
+            "description": (
+                "Used for TLS certificate fingerprints and local model-file integrity checks. "
+                "It is not used to sign certificates or authenticate model publishers."
+            ),
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "primitive": "hash",
+                    "parameterSetIdentifier": "SHA-256",
+                    "cryptoFunctions": ["digest"],
+                },
+            },
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "crypto:tls",
+            "name": "Transport Layer Security",
+            "description": (
+                "Used by LDAP StartTLS and LDAPS transports. The negotiated TLS version, "
+                "cipher suite, and peer certificate depend on runtime configuration and "
+                "the remote directory server."
+            ),
+            "cryptoProperties": {
+                "assetType": "protocol",
+                "protocolProperties": {"type": "tls"},
+            },
+        },
+    ]
+    components = assets + list(software_components.values())
+    refs_by_name = {
+        name: component["bom-ref"] for name, component in software_components.items()
+    }
+    dependencies = [
+        {
+            "ref": application["bom-ref"],
+            "dependsOn": sorted(
+                [asset["bom-ref"] for asset in assets]
+                + list(refs_by_name.values())
+            ),
+        },
+        {
+            "ref": "crypto:sha-256",
+            "dependsOn": sorted(
+                ref for name, ref in refs_by_name.items()
+                if name in {"cpython", "cryptography"}
+            ),
+        },
+        {
+            "ref": "crypto:tls",
+            "dependsOn": sorted(
+                ref for name, ref in refs_by_name.items()
+                if name in {"cpython", "ldap3"}
+            ),
+        },
+    ]
+    dependencies.extend(
+        {"ref": component["bom-ref"], "dependsOn": []}
+        for component in software_components.values()
+    )
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": f"urn:uuid:{uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "component": application,
+            "properties": [
+                {
+                    "name": "datasifter:scope",
+                    "value": (
+                        "Cryptographic algorithms and protocols evidenced in source code, "
+                        "with installed provider versions when available."
+                    ),
+                },
+                {
+                    "name": "datasifter:limitations",
+                    "value": (
+                        "User-provided certificates and private keys, local GGUF files, "
+                        "system keyring internals, and runtime-negotiated TLS details are "
+                        "not inventoried."
+                    ),
+                },
+            ],
+        },
+        "components": components,
+        "dependencies": dependencies,
+    }
+
+
 def markdown_cell(value: str) -> str:
     return value.replace("|", "\\|").replace("\n", " ")
 
@@ -185,7 +299,11 @@ def render_markdown(bom: dict[str, Any]) -> str:
         "When generated outside a build, packaged-file hashes describe the last available build,",
         "not proof that those binaries incorporate current source changes.", "",
         "Regenerate with `python tools\\generate_bom.py`; standalone builds regenerate automatically.",
-        "Dependency relationships and complete SHA-256 hashes are in [bom.json](./bom.json).", "",
+        "Dependency relationships and complete SHA-256 hashes are in [bom.json](./bom.json).",
+        (
+            "Cryptographic assets are documented separately in [CBOM.md](./CBOM.md) and "
+            "[cbom.json](./cbom.json)."
+        ), "",
         "## Python libraries", "",
         "| Library | Installed version | Dependency groups | License metadata |",
         "|---|---|---|---|",
@@ -240,8 +358,42 @@ def render_markdown(bom: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def generate(root: Path) -> None:
-    bom = create_bom(root)
+def render_cbom_markdown(cbom: dict[str, Any]) -> str:
+    lines = [
+        "# DataSifter cryptographic bill of materials", "",
+        f"Application version: **{cbom['metadata']['component']['version']}**",
+        f"Generated: {cbom['metadata']['timestamp']}", "",
+        "CycloneDX 1.6 CBOM generated from cryptographic algorithms and protocols observed in",
+        "the application source. Installed provider versions are included when resolved by",
+        "the SBOM generator; see [cbom.json](./cbom.json) for structured assets and links.", "",
+        "| Cryptographic asset | Type | Observed use |",
+        "|---|---|---|",
+    ]
+    for component in cbom["components"]:
+        crypto = component.get("cryptoProperties")
+        if not crypto:
+            continue
+        asset_type = crypto["assetType"]
+        if asset_type == "algorithm":
+            use = "SHA-256 for certificate fingerprints and local model integrity"
+        else:
+            use = "TLS for LDAP StartTLS and LDAPS; negotiation is runtime-dependent"
+        lines.append(f"| {component['name']} | {asset_type} | {use} |")
+
+    lines.extend([
+        "", "## Scope and limitations", "",
+        "- TLS versions, cipher suites, and remote certificates are runtime-negotiated or supplied.",
+        "- User-provided certificates, private keys, and GGUF model files are not included.",
+        "- OS keyring internals are platform-managed and are not inventoried.",
+        "- SHA-256 checks provide integrity/fingerprinting, not publisher authentication.",
+        "- `hmac.compare_digest` is used for constant-time comparisons; no HMAC construction is inventoried.",
+        "",
+        "Regenerate this CBOM and the SBOM with `python tools\\generate_bom.py`.",
+    ])
+    return "\n".join(lines)
+
+
+def validated_json(bom: dict[str, Any]) -> str:
     text = json.dumps(bom, indent=2) + "\n"
     errors = JsonStrictValidator(SchemaVersion.V1_6).validate_str(text)
     if errors:
@@ -252,9 +404,22 @@ def generate(root: Path) -> None:
     for dependency in bom["dependencies"]:
         if dependency["ref"] not in references or not set(dependency["dependsOn"]) <= references:
             raise ValueError("BOM dependency graph contains unresolved references.")
-    (root / "bom.json").write_text(text, encoding="utf-8")
+    return text
+
+
+def generate(root: Path) -> None:
+    bom = create_bom(root)
+    cbom = create_cbom(bom)
+    bom_text = validated_json(bom)
+    cbom_text = validated_json(cbom)
+    (root / "bom.json").write_text(bom_text, encoding="utf-8")
     (root / "BOM.md").write_text(render_markdown(bom), encoding="utf-8")
-    print(f"Generated validated BOM: {len(bom['components'])} components.")
+    (root / "cbom.json").write_text(cbom_text, encoding="utf-8")
+    (root / "CBOM.md").write_text(render_cbom_markdown(cbom), encoding="utf-8")
+    print(
+        f"Generated validated SBOM ({len(bom['components'])} components) and "
+        f"CBOM ({len(cbom['components'])} components)."
+    )
 
 
 if __name__ == "__main__":

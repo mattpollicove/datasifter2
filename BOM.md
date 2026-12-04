@@ -1,7 +1,7 @@
 # DataSifter bill of materials
 
 Application version: **0.010**
-Generated: 2026-11-22T19:33:23.878249+00:00
+Generated: 2026-12-04T15:58:32.424848+00:00
 
 Generated from the project manifest, installed distribution metadata, source files,
 and available packaged native binaries. Exact versions reflect this build environment.
@@ -14,6 +14,7 @@ not proof that those binaries incorporate current source changes.
 
 Regenerate with `python tools\generate_bom.py`; standalone builds regenerate automatically.
 Dependency relationships and complete SHA-256 hashes are in [bom.json](./bom.json).
+Cryptographic assets are documented separately in [CBOM.md](./CBOM.md) and [cbom.json](./cbom.json).
 
 ## Python libraries
 

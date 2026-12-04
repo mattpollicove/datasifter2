@@ -1,0 +1,131 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:6b5a252e-9d5c-4884-ac7d-768c0ec584d1",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-04T15:58:32.448878+00:00",
+    "component": {
+      "type": "application",
+      "bom-ref": "datasifter:0.010",
+      "name": "datasifter",
+      "version": "0.010"
+    },
+    "properties": [
+      {
+        "name": "datasifter:scope",
+        "value": "Cryptographic algorithms and protocols evidenced in source code, with installed provider versions when available."
+      },
+      {
+        "name": "datasifter:limitations",
+        "value": "User-provided certificates and private keys, local GGUF files, system keyring internals, and runtime-negotiated TLS details are not inventoried."
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:sha-256",
+      "name": "SHA-256",
+      "description": "Used for TLS certificate fingerprints and local model-file integrity checks. It is not used to sign certificates or authenticate model publishers.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "SHA-256",
+          "cryptoFunctions": [
+            "digest"
+          ]
+        }
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:tls",
+      "name": "Transport Layer Security",
+      "description": "Used by LDAP StartTLS and LDAPS transports. The negotiated TLS version, cipher suite, and peer certificate depend on runtime configuration and the remote directory server.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "tls"
+        }
+      }
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/cryptography@50.0.2",
+      "name": "cryptography",
+      "version": "50.0.2",
+      "purl": "pkg:pypi/cryptography@50.0.2",
+      "properties": [
+        {
+          "name": "datasifter:role",
+          "value": "cryptographic-provider"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/ldap3@2.9.1",
+      "name": "ldap3",
+      "version": "2.9.1",
+      "purl": "pkg:pypi/ldap3@2.9.1",
+      "properties": [
+        {
+          "name": "datasifter:role",
+          "value": "cryptographic-provider"
+        }
+      ]
+    },
+    {
+      "type": "platform",
+      "bom-ref": "cpython:3.15.2",
+      "name": "CPython",
+      "version": "3.15.2",
+      "properties": [
+        {
+          "name": "datasifter:role",
+          "value": "cryptographic-provider"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "datasifter:0.010",
+      "dependsOn": [
+        "cpython:3.15.2",
+        "crypto:sha-256",
+        "crypto:tls",
+        "pkg:pypi/cryptography@50.0.2",
+        "pkg:pypi/ldap3@2.9.1"
+      ]
+    },
+    {
+      "ref": "crypto:sha-256",
+      "dependsOn": [
+        "cpython:3.15.2",
+        "pkg:pypi/cryptography@50.0.2"
+      ]
+    },
+    {
+      "ref": "crypto:tls",
+      "dependsOn": [
+        "cpython:3.15.2",
+        "pkg:pypi/ldap3@2.9.1"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/cryptography@50.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/ldap3@2.9.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "cpython:3.15.2",
+      "dependsOn": []
+    }
+  ]
+}

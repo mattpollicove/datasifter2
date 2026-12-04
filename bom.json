@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:63a826d1-2bec-44a6-825f-db5d018ed2a6",
+  "serialNumber": "urn:uuid:5ee108a0-7503-450b-a904-073a377cfd5c",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-11-22T19:33:23.878249+00:00",
+    "timestamp": "2026-12-04T15:58:32.424848+00:00",
     "component": {
       "type": "application",
       "bom-ref": "datasifter:0.010",
@@ -1930,7 +1930,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "737a0185e9e30cca4beb385d37d973848f7c8093a1b584e6e7f749aedcdbaf50"
+          "content": "51844b6e100d9b29bd201bd2d9193720b3dde2ef79df55d026275bc9bc1c274e"
         }
       ],
       "properties": [
@@ -1981,7 +1981,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "ca573a69b8b5668e9dd4276e06be9f806261a07cd829f72f38c5924f7b31fd52"
+          "content": "716d04f89b9c4938df79c6dea3f8887e4739874ebde569e677bb3c85bfe25c72"
         }
       ],
       "properties": [

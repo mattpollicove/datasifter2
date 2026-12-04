@@ -1,6 +1,6 @@
 # DataSifter 2.0
 
-**Source version:** 0.010 | **README updated:** 2026-11-22 14:45:00 -05:00
+**Source version:** 0.010 | **README updated:** 2026-12-04 18:21:20 -05:00
 
 ## ALPHA CODE / WORK IN PROGRESS
 
@@ -60,8 +60,9 @@ not mean every operation has been verified against a live server or every listed
 
 ### Testing evidence and current limitations
 
-- Most recent full-suite validation: **565 passed** on Windows on 2026-11-22, including
-  the configured live LDAP and Active Directory tests.
+- Latest full-suite run on Windows on 2026-12-04: **536 passed, 30 errors**; the configured
+  live LDAP and Active Directory targets timed out. The last successful full-suite validation
+  was **565 passed** on 2026-11-22, including the live directory tests.
 - Automated coverage includes configuration, LDAP service behavior, filters, certificates,
   workers, Qt UI interactions, model approval/download safeguards, and BOM generation.
   Model inference tests use fakes where appropriate; passing them is not a real-model benchmark.
@@ -602,16 +603,19 @@ do not copy only the executable.
 
 ## Library and component inventory
 
-Consult [BOM.md](./BOM.md) and the CycloneDX 1.6 [bom.json](./bom.json) before adding functionality.
-Reuse existing components where appropriate, then refresh both inventories after changes:
+Consult [BOM.md](./BOM.md), the CycloneDX 1.6 [bom.json](./bom.json), and the
+cryptographic inventory in [CBOM.md](./CBOM.md) and [cbom.json](./cbom.json) before adding
+functionality. Reuse existing components where appropriate, then refresh all inventories after changes:
 
 ```powershell
 python -m pip install -e ".[dev,local-ai,packaging,bom]"
 python tools\generate_bom.py
 ```
 
-Generation validates the CycloneDX schema and dependency references, resolves only the project's
+Generation validates CycloneDX schemas and dependency references, resolves only the project's
 installed dependency closure, and inventories source files and available packaged native binaries.
-It fails explicitly if a required distribution is missing or incompatible. Standalone builds refresh
-both files after packaging. Platform-specific dependencies for other operating systems and unprovided
-LDAP servers/models are not claimed as resolved. Regenerate on each target build environment.
+The CBOM records source-evidenced SHA-256 and TLS use; it does not claim user-provided certificates,
+private keys, or runtime-negotiated cipher suites. Generation fails explicitly if a required
+distribution is missing or incompatible. Standalone builds refresh all inventories after packaging.
+Platform-specific dependencies for other operating systems and unprovided LDAP servers/models are
+not claimed as resolved. Regenerate on each target build environment.

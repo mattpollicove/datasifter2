@@ -104,7 +104,8 @@ Quality gates:
   LDAP server or real model was tested unless it actually was.
 - Run the smallest relevant test set, then the full test suite and Ruff when appropriate.
 - Update directly affected documentation. After functionality, dependency, or component
-  changes, regenerate and review BOM.md and bom.json using the repository instructions.
+  changes, regenerate and review BOM.md, bom.json, CBOM.md, and cbom.json using the
+  repository instructions.
 - Do not run a standalone build casually: its build spec increments the version by 0.001.
   Build only when requested or required for release validation, and report that evidence
   separately from source tests.
@@ -242,7 +243,7 @@ was explicitly provided.
 
 Implement the complete slice, run its focused tests and Ruff on touched code, and fix
 failures caused by this change. Update directly related documentation. If functionality,
-dependencies, or components changed, regenerate BOM.md and bom.json with
+dependencies, or components changed, regenerate BOM.md, bom.json, CBOM.md, and cbom.json with
 `python tools\generate_bom.py` and review their diffs.
 
 At completion report: changed files, acceptance criteria met, exact commands/results,
@@ -345,8 +346,8 @@ Run the relevant checks, then the repository's full source checks:
 `.\.venv\Scripts\python.exe -m ruff check src tests tools`
 `git diff --check`
 
-If functionality, dependencies, or components changed, regenerate BOM.md and bom.json
-with `python tools\generate_bom.py` and review the diff. Do not run a standalone build
+If functionality, dependencies, or components changed, regenerate BOM.md, bom.json, CBOM.md,
+and cbom.json with `python tools\generate_bom.py` and review the diff. Do not run a standalone build
 unless release validation was requested; the build reserves a new 0.001 version.
 
 Return a concise verification report listing exact commands and results, evidence gaps,

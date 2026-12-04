@@ -18,13 +18,14 @@
   contain broad responsibilities. Refactor only the cohesive responsibility needed for
   the task, preserve behavior with focused tests, and consult
   [DEVELOPMENT_ISSUES.md](../DEVELOPMENT_ISSUES.md) for past regression causes.
-- Before adding functionality, consult [BOM.md](../BOM.md) and [bom.json](../bom.json).
+- Before adding functionality, consult [BOM.md](../BOM.md), [bom.json](../bom.json),
+  [CBOM.md](../CBOM.md), and [cbom.json](../cbom.json).
   Reuse listed libraries/components where appropriate; do not add dependencies without
   checking existing capabilities.
-- After changing functionality, dependencies, or components, regenerate both inventories
+- After changing functionality, dependencies, or components, regenerate all inventories
   with `python tools\generate_bom.py` and review the changes. Never invent versions or licenses.
 - Standalone builds increment the version by 0.001 unless explicitly overridden.
-  Follow the [build instructions](../README.md#standalone-build); the build also refreshes the BOM.
+  Follow the [build instructions](../README.md#standalone-build); the build also refreshes the BOMs.
 - Always include the live LDAP tests when testing: `python -m pytest` runs
   `tests/test_live_ldap.py` and `tests/test_live_datalens.py` against the non-production test
   directories configured in the git-ignored `tests/live_ldap.local.json` (standards-based

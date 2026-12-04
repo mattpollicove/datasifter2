@@ -21,10 +21,10 @@ to agree on scope and avoid duplicate work.
    current progress, and roadmap status when affected. Update the specification or plan if
    the intended scope changes. For documentation-only work, state that runtime tests are
    not applicable and record the links/examples you checked.
-4. **Update the inventories when required.** Consult [BOM.md](./BOM.md) and
-   [bom.json](./bom.json) before adding functionality or dependencies. Reuse existing
-   capabilities. After changing functionality, dependencies, or components, regenerate both
-   inventories and review their diff; never invent versions or licenses.
+4. **Update the inventories when required.** Consult [BOM.md](./BOM.md), [bom.json](./bom.json),
+   [CBOM.md](./CBOM.md), and [cbom.json](./cbom.json) before adding functionality or
+   dependencies. Reuse existing capabilities. After changing functionality, dependencies, or
+   components, regenerate all inventories and review their diff; never invent versions or licenses.
 5. **Review the diff.** Keep changes focused. Do not commit credentials, local profiles,
    directory entry data, private certificates/keys, GGUF weights, virtual environments, or
    generated builds. Preserve applicable license notices.
