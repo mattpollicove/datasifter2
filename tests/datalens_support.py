@@ -84,8 +84,17 @@ class MockDirectory:
     def person(self, name: str) -> dict[str, list]:
         """Attributes of a valid person entry on this backend, without the naming value."""
         if self.backend is AD:
-            return {"objectClass": ["user"], "sAMAccountName": [name.lower()]}
-        return {"objectClass": ["inetOrgPerson"], "sn": [name]}
+            account_name = name.lower().replace(" ", "")
+            return {
+                "objectClass": ["user"],
+                "sAMAccountName": [account_name],
+                "userPrincipalName": [f"{account_name}@example.test"],
+            }
+        return {
+            "objectClass": ["inetOrgPerson"],
+            "sn": [name],
+            "uid": [name.lower().replace(" ", "")],
+        }
 
     def add(self, dn: str, attributes: dict) -> None:
         naming = dn.split(",", 1)[0].split("=", 1)

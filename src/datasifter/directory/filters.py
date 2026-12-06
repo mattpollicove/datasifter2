@@ -15,6 +15,8 @@ def validate_filter(expression: str) -> None:
     text = expression.strip()
     if not text:
         raise FilterSyntaxError("Filter cannot be empty.")
+    if "\0" in text:
+        raise FilterSyntaxError(r"NUL bytes in LDAP filters must be escaped as '\00'.")
 
     index = 0
 
@@ -79,6 +81,10 @@ def validate_filter(expression: str) -> None:
                 match = None
         if not match:
             raise FilterSyntaxError("Assertion must contain a valid LDAP comparison operator.")
+        if match.groupdict().get("operator") != "=" and "*" in match.group("value"):
+            raise FilterSyntaxError(
+                r"Unescaped '*' is only valid with '='; escape a literal '*' as '\2a'."
+            )
         if re.search(r"\\(?![0-9a-fA-F]{2})", match.group("value")):
             raise FilterSyntaxError("Filter escape sequences must contain two hexadecimal digits.")
         return position

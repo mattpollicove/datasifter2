@@ -28,23 +28,10 @@ from pydantic import (
 )
 
 from datasifter.datalens.dn import normalize_dn, normalize_rdn
+from datasifter.directory.audit import SENSITIVE_ATTRIBUTES
 from datasifter.directory.filters import validate_filter
 
 REDACTED = "<redacted>"
-
-# Attributes whose values are credentials or credential material (lower case).
-SENSITIVE_ATTRIBUTES = frozenset(
-    {
-        "userpassword",
-        "unicodepwd",
-        "authpassword",
-        "dbcspwd",
-        "supplementalcredentials",
-        "sambantpassword",
-        "sambalmpassword",
-        "krbprincipalkey",
-    }
-)
 
 _ATTRIBUTE_NAME = re.compile(
     r"(?:[A-Za-z][A-Za-z0-9-]*|[0-9]+(?:\.[0-9]+)+)(?:;[A-Za-z0-9-]+)*"
@@ -542,7 +529,7 @@ class RequestedChange(DataLensModel):
     """One requested change to an entry, in everyday terms: "set department to Sales"."""
 
     term: str = Field(min_length=1)
-    operation: ChangeOperation = ChangeOperation.REPLACE
+    operation: ChangeOperation | None = None
     values: tuple[WritableValue, ...] = ()
 
     @field_validator("values", mode="before")

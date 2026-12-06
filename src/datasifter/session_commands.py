@@ -17,6 +17,7 @@ DISCONNECT = "disconnect"
 LIST_TARGETS = "list"
 CURRENT_TARGET = "status"
 COUNT_PEOPLE = "count_people"
+COUNT_OBJECTS = "count_objects"
 MONITOR = "monitor"
 
 _PREFIX = r"^\s*(?:please\s+)?"
@@ -36,6 +37,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         (CURRENT_TARGET, r"(?:target|session)\s+status"),
         (CURRENT_TARGET, r"what\s+directory\s+am\s+i\s+connected\s+to"),
         (COUNT_PEOPLE, r"(?:how\s+many\s+(?:people|users)(?:\s+are)?\s+in\s+the\s+directory|count\s+(?:people|users))"),
+        (COUNT_OBJECTS, r"(?:how\s+many\s+(?:objects|entries)(?:\s+are)?\s+in\s+the\s+directory|count\s+(?:directory\s+)?(?:objects|entries))"),
         (MONITOR, r"(?:show\s+)?(?:directory\s+)?(?:stats|statistics|monitoring)(?:\s*\(\s*cn\s*=\s*monitor\s*\))?"),
         (MONITOR, r"show\s+(?:the\s+)?(?:directory\s+)?monitor"),
     )

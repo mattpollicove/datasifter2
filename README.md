@@ -1,6 +1,6 @@
 # DataSifter 2.0
 
-**Source version:** 0.010 | **README updated:** 2026-12-04 18:21:20 -05:00
+**Source version:** 0.010 | **README updated:** 2026-12-06 18:42:11 -05:00
 
 ## ALPHA CODE / WORK IN PROGRESS
 
@@ -22,7 +22,8 @@ offline llama.cpp assistant.
 to produce validated `search`, `proposed_mutation`, or `clarify` intents. Inference runs on
 your machine and uses request text plus structural schema names, never directory row values.
 Searches follow the existing AI confirmation setting (on by default). Mutation intents require
-a typed dry-run preview and explicit user confirmation; the model cannot apply changes.
+a typed dry-run preview and explicit user confirmation; the review shows the LDAP operation,
+exact target DN, and proposed key-value payload or changes. The model cannot apply changes.
 For AI-assisted software development practices, see
 [AI_DEVELOPMENT.md](./AI_DEVELOPMENT.md).
 
@@ -47,7 +48,7 @@ features all available today.
 | Area | Implemented capabilities |
 | --- | --- |
 | Profiles and credentials | Create/edit/delete profiles, network and authentication checks, local JSON preferences, OS keyring integration, read-only profiles |
-| Directory Workbench | Paged DIT browsing, LDAP filter searches, attribute editing, schema-guided entry creation, delete, rename/move, password modification, validated LDIF import/export |
+| Directory Workbench | Paged DIT browsing, LDAP filter searches, attribute editing, schema-guided entry creation, delete, rename/move, password modification, validated LDIF import/export, local write-operation audit |
 | Transport and safety | Plain LDAP warnings, StartTLS/LDAPS, custom CA/client certificates, TOFU approval and rotation checks, write confirmations |
 | Schema inspector | Object-class filtering with inherited attributes and progressive attribute-name search |
 | Data Lens | Local GGUF selection/download/approval, integrity checks, model reuse, schema-validated structured intents with one JSON repair attempt, reviewed searches, mutation dry-run previews, typed target session commands (connect, switch, disconnect, list targets, current target) |
@@ -60,9 +61,9 @@ not mean every operation has been verified against a live server or every listed
 
 ### Testing evidence and current limitations
 
-- Latest full-suite run on Windows on 2026-12-04: **536 passed, 30 errors**; the configured
-  live LDAP and Active Directory targets timed out. The last successful full-suite validation
-  was **565 passed** on 2026-11-22, including the live directory tests.
+- Latest full-suite run on Windows on 2026-12-06: **647 passed, 30 errors**; both configured
+  live LDAP/Active Directory targets on port 389 timed out. The last successful full-suite
+  validation was **565 passed** on 2026-11-22, including the live directory tests.
 - Automated coverage includes configuration, LDAP service behavior, filters, certificates,
   workers, Qt UI interactions, model approval/download safeguards, and BOM generation.
   Model inference tests use fakes where appropriate; passing them is not a real-model benchmark.
@@ -119,6 +120,12 @@ execution-policy error, run the application directly without changing that polic
 .\.venv\Scripts\python.exe -m datasifter
 ```
 
+For a quick source launch from the repository root, use `run.bat` on Windows or
+`./run.sh` on macOS/Linux. The scripts prefer the repository's `.venv` and otherwise
+use an installed Python interpreter; they do not install dependencies. Install the
+project first with the command above. On macOS/Linux, if needed, make the script
+executable once with `chmod +x run.sh`.
+
 Directory changes are initiated from the natural-language request field in the
 Directory Workbench. Connect to a writable profile, enter a create, add, update,
 delete, or move command, and confirm the requested operation.
@@ -128,15 +135,29 @@ install `-e ".[dev]"`; AI actions will report that the optional dependency or mo
 **Data Lens** (formerly Directory Lens) is the request field in the Directory Workbench. It
 translates natural-language requests into validated search, proposed-mutation, or clarification
 intents with the optional local model, and manages the target session. Open **Settings → Application settings**
-for grouped **Data Lens**, **Safety**, and **Appearance** options. Disable Data Lens
+for grouped **Data Lens**, **Safety**, **Appearance**, and **Profiles** options. Disable Data Lens
 to hide its workspace panel and release the loaded model; re-enable it from the same screen.
 The approved model file is retained, and manual LDAP searches remain available. At startup and
 before an AI request, Data Lens offers to load an approved model if it is not already loaded,
 or to open settings if no approved model is selected. Declining does not disable manual searches
 or target-session commands. **Run request** is enabled when a directory is connected, a request
 is entered, and active operations have finished. A search is resolved to a typed LDAP search and follows the
-AI confirmation preference (on by default). A mutation is resolved to a typed dry-run preview;
-the request field applies it only after explicit confirmation, regardless of search preferences.
+AI confirmation preference (on by default) for editing its filter. Manual-filter and Data Lens
+searches still present the active profile's Base DN for confirmation,
+with an option to narrow the query to a descendant. Both provide a scope selector: `base` searches
+the target object, `one` its immediate children, and `sub` the full subtree. Data Lens searches
+retain their proposed scope; manual searches default to `sub`. **Explain Scopes** beside the
+selector provides definitions and examples.
+A mutation is resolved to a typed dry-run preview. Its confirmation dialog shows the LDAP
+operation, exact target DN, and proposed key-value payload or changes; the request field applies
+it only after explicit confirmation, regardless of search preferences.
+For Active Directory group creation, both the Data Lens request and the Workbench create form
+require an explicit Security/Distribution category and Global/Domain Local/Universal scope;
+DataSifter derives and validates `groupType` from those choices. Data Lens asks when either
+choice is missing. Group membership changes use the schema-appropriate `member`, `uniqueMember`,
+or `memberUid` attribute. The Workbench also provides schema-driven create/update/delete for
+generic entries and confirmed move/rename (Modify DN); container deletes can include descendants
+only through the explicit recursive-delete option.
 The separate Directory Workbench controls retain their own confirmation flows. Press **Enter** to run the request;
 **Shift+Enter** inserts a new line. No font picker is provided; the application keeps the system
 font.
@@ -156,6 +177,10 @@ backend differences, and safety constraints in copyable text. Examples illustrat
 are not a guarantee of how a particular GGUF model interprets a request. Directory schema and
 permissions still determine which attributes and operations are available.
 
+**Help → Help Guide** provides searchable, keyboard-navigable instructions for directory
+searches, scopes and filters, CRUD and LDIF workflows, transport security, backend differences,
+and common LDAP errors. The Data Lens help catalog remains a separate menu item.
+
 Data Lens accepts these target session commands, with or without a connection. They are matched
 locally against the whole request and never use the model, so no model needs to be selected:
 
@@ -166,7 +191,7 @@ locally against the whole request and never use the model, so no model needs to 
 | `list targets` | Lists saved profiles and marks the connected and last connected ones. |
 | `current target` | Shows the connected profile, its base DN, and whether it is read-only. |
 | `What directory am I connected to?` | Shows the same connection details. |
-| `How many people in the directory?` or `count people` | Choose the profile's starting location or a selected tree location and count visible person accounts below it. |
+| `How many people in the directory?` or `count people` | Choose the profile's starting location or a selected tree location, then select `base`, `one`, or `sub` scope to count visible person accounts. **Explain Scopes** provides definitions and examples. |
 | `Show directory stats` | Read numeric statistics under `cn=monitor` when available. Choose current access, a saved profile for the same endpoint, or one-time credentials. |
 
 A profile is matched by name, then host, then a unique part of its name; an ambiguous or unknown
@@ -192,8 +217,22 @@ is reported instead of being treated as an intent. Only relevant object-class an
 (for example "phone" → `telephoneNumber`, `homePhone`, `mobile`) are sent, trimmed to fit the
 model's 4,096-token context. The directory resolver maps everyday terms, resolves names only when
 unambiguous, validates LDAP filters, and asks for clarification when information is missing.
-Search review shows the filter, base DN, scope, returned attributes, and result limit. Search
-results redact credential attributes. Mutation proposals use the typed resolver and display a
+Every manual-filter and Data Lens search shows a per-query review with the filter, profile Base
+DN as the default, scope, returned attributes, and result limit. The Base DN review remains
+enabled when AI filter confirmation is disabled; the filter is then read-only. A query may use
+the profile Base DN or a descendant, not a location outside the profile's starting point. Search
+scope choices are `base` (the target object), `one` (immediate children), and `sub` (the full
+subtree). Manual searches default to `sub`, while Data Lens searches preserve the scope they
+propose. The adjacent **Explain Scopes** button displays definitions and examples. People counts
+offer the same scope choices and default to `sub`. Enter `count directory objects` in Data Lens
+to count all visible entries from the active profile Base DN; it uses the same scopes and paged
+LDAP results.
+Search results redact credential attributes.
+Structured search values escape `*`, `(`, `)`, `\`, and NUL according to RFC 4515; the search
+operator adds wildcard tokens only for intentional substring or prefix/suffix matches. In a raw
+LDAP filter, unescaped `*` remains wildcard syntax and `\2a` represents a literal asterisk.
+Malformed filters, including raw NUL bytes, are rejected before an LDAP request.
+Mutation proposals use the typed resolver and display a
 read-only dry-run preview; the model has no call path to an LDAP write.
 
 The **Data Lens log** tab records, for this session only, model changes (previous/new file
@@ -273,10 +312,20 @@ Saved passwords, client-key passphrases, and profile-scoped TOFU trust are not c
 Newly entered credentials follow the editor's existing storage choices, and certificate trust
 may need to be established again for the new profile.
 DataSifter selects the last successfully connected profile when it starts and uses it if you click
-**Connect** with no profile selected. It does not reconnect automatically.
+**Connect** with no profile selected. By default, after adding or editing a profile, DataSifter asks
+**Connect to this profile now?** The prompt's **Remember my choice / Always do this** option
+saves Yes as **Always Connect** or No as **Never Connect**. Change
+**Application settings → Profiles → After saving a profile** to **Ask**, **Always Connect**, or
+**Never Connect** at any time. This also applies to **Save As**.
+Enable **Read-Only Mode (block all directory changes)** in the wizard or profile editor to make
+the profile non-mutating. The LDAP service rejects create, modify, LDIF import, delete,
+move/rename, and password-change operations before opening a write connection; disabling UI
+controls is an additional safeguard, not the enforcement boundary.
 New profiles default to **Simple bind**; choose another authentication mode when needed. **List
 profiles** displays saved profile names, endpoints, transports, and authentication modes, and is
-disabled when no profiles are saved.
+disabled when no profiles are saved. The connected profile is marked `[connected]` in that list
+and in the toolbar's profile dropdown; a last-connected profile is not marked active when
+disconnected.
 Use **Delete profile** to remove the selected local profile. After confirmation, DataSifter
 deletes that profile's saved password and client-key passphrase from the OS keyring, its
 session-only bind password, and its profile-scoped TOFU certificate; it does not delete
@@ -293,13 +342,16 @@ keyring option is selected. Clearing a saved password removes it from the keyrin
 the active profile requires connecting again.
 The Show password and Save password options share one row in both flows.
 
-The connection wizard and **Edit profile** dialog include two independent diagnostics using
-the current field values, including the entered bind password. No profile or credentials are
-saved by testing. A profile name and base DN are not needed for these tests; they are required
-when saving. Inputs and Save are disabled during a test; Cancel requests cancellation.
+The connection wizard and **Edit profile** dialog include a network reachability check and
+an authentication test using the current field values, including the entered bind password.
+In the wizard, **Test Connection** checks the LDAP bind and keeps the wizard open; the separate
+**Test network reachability** check only tests TCP connectivity. Failures are shown in the
+dialog, including the LDAP/AD bind error. No profile or credentials are saved by testing.
+A profile name and base DN are not needed for these tests; they are required when saving.
+Inputs and Save are disabled during a test; Cancel requests cancellation.
 **Cancel check** stops a running network or authentication check without closing the dialog.
 Tests are optional and do not gate saving. Changing settings clears the displayed test result.
-In the wizard, both checks are on the security and connection checks step; the edit dialog
+In the wizard, the checks are on the security and connection checks step; the edit dialog
 places them near the corresponding fields. After authentication succeeds, the application reads
 Root DSE naming contexts and populates the editable **Base DN** dropdown, preferring the server's
 default context when advertised. The Root DSE query requests its available user and operational
@@ -308,9 +360,14 @@ Existing/manual selections are
 preserved. If the server advertises no contexts, enter a DN manually; discovery errors are
 reported as test failures. Changing connection or credential settings clears discovered options.
 
-For a first-use or changed TLS certificate, verify and accept its fingerprint,
-then click **Test authentication** again to perform the bind. Accepted draft trust is kept
-temporary until Save; canceling the dialog does not replace the saved profile's trust.
+New profiles verify TLS certificates by default. Choose **Custom CA Cert Path** to use a
+specific CA bundle. **Allow Self-Signed / Ignore Cert Errors** permits an untrusted certificate
+chain only after fingerprint review and approval; hostname and certificate validity checks
+remain enforced. The wizard also offers **Chase LDAP referrals**, off by default to avoid
+unexpected cross-server searches. For a first-use or changed TLS certificate, verify and accept
+its fingerprint, then click **Test Connection** in the wizard or **Test authentication** in
+the editor again to perform the bind. Accepted draft trust is temporary until Save; canceling
+the dialog does not replace the saved profile's trust.
 
 ## Directory Workbench
 
@@ -341,17 +398,28 @@ Selecting another entry, searching, reconnecting, moving, editing the active pro
 the application with pending changes asks whether to discard them (Cancel keeps the entry).
 A search that matches nothing shows a **No entries found** dialog and leaves the current
 directory view unchanged.
-Delete and rename/move actions require confirmation by default. Their **Don't ask again**
-options are saved separately in the configuration. **Application settings → Safety** and the
-**Settings → Directory safety** shortcuts restore or override each confirmation.
-With delete confirmation disabled, deletion is non-recursive; recursive deletion remains an
-explicit option in the enabled delete confirmation dialog.
+Delete and rename/move actions require confirmation by default. The delete dialog's **Do not ask
+again** option suppresses further delete prompts for the current application session only.
+Persistent confirmation preferences are available in **Application settings → Safety** and the
+**Settings → Directory safety** shortcuts. **Reset Confirmation Prompts** in Safety restores all
+confirmation preferences and clears session overrides when saved. Without a delete confirmation
+dialog, deletion is non-recursive; recursive deletion remains an explicit option in the dialog.
+Deleting a non-empty container non-recursively is rejected by LDAP with
+`NOT_ALLOWED_ON_NON_LEAF`; the confirmation dialog explains this before offering recursive
+deletion.
 
 The filter editor highlights LDAP attribute names, operators, and boolean operators.
 **Clear filter** resets it to `(objectClass=*)` and searches again; pending entry edits
-still require confirmation, and a failed search leaves the current directory view unchanged. Use
+still require confirmation, the search-base review applies to each query, and a failed search
+leaves the current directory view unchanged. Use
 **Schema inspector** and **Load directory schema** after connecting to display the server's
 object classes, required/optional attributes, and advertised attribute types.
+Use RFC 4515 filters such as `(|(cn=j*)(sAMAccountName=smith*))` to find one or multiple users;
+select a result to inspect its attributes. **Show operational attributes** adds the LDAP `+`
+selector to the usual `*` request; regular attributes such as `memberOf` remain included by `*`.
+Valid `objectGUID` and `objectSid` values display as UUID and SID strings. Other raw binary
+values, including photos and certificates, and malformed GUID/SID values appear only as hidden
+byte-count placeholders. `objectGUID`, `objectSid`, and `distinguishedName` are marked read-only.
 Select an **objectClass** to restrict the list to that class and its allowed attributes,
 including attributes inherited from parent classes. Type in the attribute search field to
 progressively filter attribute names (case-insensitive substring matching); clear it and choose
@@ -391,6 +459,16 @@ not its descendants. Export reads the current server values, excludes operationa
 attributes, validates the generated LDIF, and writes it atomically. The confirmation warns
 that returned attributes may contain sensitive directory data; protect the exported file.
 
+Use **Directory → Export search results** to save CSV, JSON, or LDIF for the current search.
+Exports contain only top-level search hits already fetched into the view; load additional
+pages from the tree before exporting if you need them. Export does not issue another LDAP
+search. It uses the attributes fetched for each result, including operational attributes when
+they were requested with **Show operational attributes**. CSV represents each attribute's
+values as a JSON array in its cell; JSON stores attribute values as arrays. CSV and JSON render
+`objectGUID` and `objectSid` as readable UUID/SID strings and safely mask other binary values.
+LDIF preserves the fetched LDAP bytes and base64-encodes values as required. The confirmation
+shows the number of loaded entries and warns that the file may contain sensitive directory data.
+
 ### Persistent diagnostics
 
 On Windows, the log is `%APPDATA%\DataSifter\logs\datasifter.log`. On other platforms it is
@@ -411,13 +489,19 @@ structure remain visible, so treat log files as sensitive and review them before
 An unexpected Python error displays the diagnostic path; more detailed exception messages may
 still appear in the terminal.
 
-Data Lens confirmed mutations additionally append structured events to
-`logs/datalens-audit.jsonl` under the profile configuration directory. Events record a timestamp,
-correlation ID, operation, backend and outcome; they omit DNs, attribute values, prompts,
-credentials and exception messages. This file is not rotated automatically. It covers only
-Data Lens mutation proposals, not other application or directory activity, and is not tamper-proof.
-An audit write failure blocks execution before submission; if an outcome cannot be recorded
-after submission, DataSifter reports that the directory must be checked before retrying.
+Executed Workbench and Data Lens writes append events to
+`logs/directory-write-audit.jsonl` under the profile configuration directory. Each write records
+the UTC timestamp, profile identity, target DN (and source DN for moves), operation, changed
+attribute values before and after, and success/error outcome. Password and other credential
+attributes are redacted; binary values are represented by their size. Error messages are omitted.
+LDIF imports and recursive deletes are logged per underlying write. This append-only file is not
+rotated automatically or tamper-proof. A write is blocked if its initial audit event cannot be
+saved; if the directory change succeeds but its final audit event cannot be saved, DataSifter
+reports that the directory must be checked before retrying.
+
+Data Lens mutation proposals also retain their supplemental metadata events in
+`logs/datalens-audit.jsonl`; those events contain a timestamp, correlation ID, operation, backend,
+and outcome without DNs, attribute values, prompts, credentials, or exception messages.
 
 Canceling active operations closes their LDAP sockets and signals every current worker. Cancellation
 is passed to network tests, certificate inspection, authentication, schema reads, entry reads, and
@@ -495,6 +579,15 @@ if preview.preview.can_apply:
   `memberOf` and other system attributes; decodes `userAccountControl`; warns that an account
   created without a password is disabled; writes `unicodePwd` in the required encoding and
   only over LDAPS or StartTLS; protects critical system objects.
+- **Account state and passwords:** the Workbench's **Account state** menu enables or disables
+  accounts using `userAccountControl` on Active Directory or a schema-supported disable
+  attribute on Standard LDAP. Unlocking sets AD `lockoutTime` to `0`; Standard LDAP removes
+  `pwdAccountLockedTime` when the schema exposes it. Administrator password resets use
+  `unicodePwd` for AD and `userPassword` for Standard LDAP. AD can set `pwdLastSet=0` to require
+  a password change at next logon; Standard LDAP has no universal equivalent. Every password
+  write requires LDAPS or StartTLS: plaintext LDAP is blocked before connecting, with the
+  Active Directory `WILL_NOT_PERFORM` restriction explained. Password changes remain read-only
+  protected and reset previews require confirmation.
 - **Limits:** a preview is advisory; access control or a concurrent change can still make
   the server refuse. Each lookup opens its own connection. The application imports the typed
   engine, but standalone builds have not yet been rebuilt or clean-target validated.
@@ -535,6 +628,18 @@ else:
 - **Missing information:** creating an entry asks for its name, its location and the
   attributes the schema requires; a move asks for a destination; deleting an entry that has
   subordinate entries asks whether to include them.
+- **User creation:** Active Directory requires `cn`, `sAMAccountName`, `userPrincipalName`,
+  and an existing OU/container or the profile Base DN. Standard LDAP defaults to
+  `inetOrgPerson` and requires `cn`, `sn`, and `uid`; `posixAccount` is added only when
+  requested, and schema-required POSIX attributes are prompted for. The adapters enforce these
+  requirements even when a caller bypasses the natural-language resolver.
+- **Multi-valued updates:** `proxyAddresses`, `member`, `description`, and `objectClass` require
+  an explicit add, remove-specific-values, or replace-all operation. Ambiguous requests ask
+  which operation is intended; the review preview labels the selected operation so adding or
+  removing values does not silently replace the existing set.
+- **Directory errors:** Constraint, insufficient-access, and object-class violations include
+  plain-English remediation. Other LDAP result codes and their raw diagnostic messages are
+  shown verbatim.
 - **Account state:** "disabled", "active" and "locked" use `userAccountControl` and
   `lockoutTime` on Active Directory, and whichever of `nsAccountLock`,
   `ds-pwp-account-disabled`, `loginDisabled` and `pwdAccountLockedTime` the server's schema
@@ -549,8 +654,10 @@ else:
 
 ## LDAP transport
 
-Profiles support plain LDAP, StartTLS, and LDAPS. TLS connections require certificate validation.
-Configure a CA certificate for private PKI. Never use plain LDAP on an untrusted network.
+Profiles support plain LDAP, StartTLS, and LDAPS. TLS connections require hostname and validity
+checks; custom CA bundles are supported. Self-signed/untrusted chains require explicit
+fingerprint approval. LDAP referral chasing is disabled by default and can be enabled per profile.
+Never use plain LDAP on an untrusted network.
 
 ## Tests
 
@@ -578,8 +685,12 @@ python -m PyInstaller datasifter.spec
 ```
 
 Each invocation of the spec reserves the next build version, increasing it by `0.001`.
-The version appears in the window title and permanently in the status bar. For testing, the
-title also shows when the build was made in local time, for example
+The version appears in the window title and permanently in the status bar, alongside the
+connected directory profile (with a `[Read-Only]` badge when applicable) and selected AI
+model's load state. When disconnected, the status bar shows `Directory: not connected`. The full
+connected profile name also appears on a wrapped line below the Directory toolbar. The profile
+selector and status bar provide full-name tooltips when their compact display is constrained.
+For testing, the title also shows when the build was made in local time, for example
 `DataSifter 2.0 - v0.006 (built 2026-11-01 13:06:55)`. The spec records the time in the
 generated `src/datasifter/_build_stamp.py`. Running from source (`python -m datasifter`) shows
 `source <time>` instead, using the newest modification time of the package's Python files.

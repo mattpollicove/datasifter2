@@ -43,10 +43,18 @@ Diagnostic logs are stored locally, rotate, and contain sanitized LDAP protocol
 events. Distinguished names and directory structure may remain visible, so
 treat logs as sensitive and review them before sharing. Raw NLP requests,
 prompts, and model responses are not persisted in these diagnostic files.
-Data Lens mutation events are stored separately in a local JSON-lines audit file. They contain
-timestamps, correlation IDs, operation types, backends, and outcomes, but no DNs, attribute
-values, requests, credentials, or error messages. This file is not automatically rotated and
-does not cover operations outside Data Lens.
+Executed directory writes are stored in `logs/directory-write-audit.jsonl` under the local
+configuration directory. Records include timestamps, profile identity, target DNs, operation
+types, changed-attribute before/after values, and success/error outcomes. Password and other
+credential attributes are redacted; binary values are represented by their size, and raw error
+messages are not recorded. LDIF imports and recursive deletes are recorded per underlying write.
+The file is not automatically rotated or tamper-proof. A write is blocked if its initial audit
+record cannot be saved; failure to save the final outcome is surfaced so the directory can be
+checked before retrying.
+
+Data Lens mutation proposals additionally retain supplemental metadata-only events in
+`logs/datalens-audit.jsonl`, including timestamps, correlation IDs, operation types, backends, and
+outcomes. Those events omit DNs, attribute values, requests, credentials, and error messages.
 
 For support, open a [GitHub Issue](https://github.com/mattpollicove/datasifter2/issues).
 Redact credentials, directory entry data, and sensitive log details before

@@ -21,7 +21,7 @@ class BackendHelp(DataLensModel):
 
 
 class DirectoryInformationHelp(DataLensModel):
-    key: Literal["current_target", "count_people", "monitor"]
+    key: Literal["current_target", "count_people", "count_objects", "monitor"]
     example: str
     description: str
 
@@ -40,13 +40,27 @@ def get_help_catalog(registry: AliasRegistry | None = None) -> HelpCatalog:
     registry = registry if registry is not None else AliasRegistry()
     return HelpCatalog(
         intents=(
-            IntentHelp(intent="search", operation="search", description="Search directory entries.",
-                       example="Find users with the job title Engineer."),
+            IntentHelp(
+                intent="search",
+                operation="search",
+                description=(
+                    "Search directory entries. Confirm the profile's Base DN for each query; "
+                    "an override must be a descendant."
+                ),
+                example="Find users with the job title Engineer.",
+            ),
             IntentHelp(intent="proposed_mutation", operation="create",
-                       description="Propose creating an entry.",
+                       description=(
+                           "Propose creating an entry. User requirements depend on the "
+                           "connected directory type."
+                       ),
                        example="Create a user named Alex in the People container with last name Smith."),
             IntentHelp(intent="proposed_mutation", operation="update",
-                       description="Propose changing an entry.",
+                       description=(
+                           "Propose changing an entry. For proxyAddresses, member, description, "
+                           "and objectClass, distinguish adding values, removing specific values, "
+                           "and replacing all values; ask when the operation is unclear."
+                       ),
                        example="Set Alex Smith's job title to Engineer."),
             IntentHelp(intent="proposed_mutation", operation="delete",
                        description="Propose deleting an entry.",
@@ -66,9 +80,21 @@ def get_help_catalog(registry: AliasRegistry | None = None) -> HelpCatalog:
             DirectoryInformationHelp(
                 key="count_people", example="How many people in the directory?",
                 description=(
-                    "Choose the profile's starting location or a location selected in the tree. "
-                    "Counts visible person accounts in that subtree; permissions can hide entries. "
-                    "The count uses the backend's person filter and requires paged LDAP results."
+                    "Choose the configured profile Base DN or a descendant selected in the tree, "
+                    "then choose base (the starting object), one (immediate children), or sub "
+                    "(the full subtree). Counts visible person accounts; permissions can hide "
+                    "entries. The count uses the backend's person filter and requires paged "
+                    "LDAP results. Use Explain Scopes for definitions and examples."
+                ),
+            ),
+            DirectoryInformationHelp(
+                key="count_objects", example="Count directory objects",
+                description=(
+                    "Counts all visible LDAP entries from the active profile Base DN using "
+                    "(objectClass=*). Choose base (the starting object), one (immediate children), "
+                    "or sub (the full subtree); scope defaults to sub. Counts use paged LDAP "
+                    "results and require server support for the paged-results control. "
+                    "Permissions can hide entries. Use Explain Scopes for definitions and examples."
                 ),
             ),
             DirectoryInformationHelp(
@@ -86,21 +112,52 @@ def get_help_catalog(registry: AliasRegistry | None = None) -> HelpCatalog:
             BackendHelp(
                 backend=DirectoryBackend.STANDARD_LDAP,
                 differences=(
-                    "User and group object classes and account-state attributes depend on the server schema.",
-                    "Username commonly maps to uid; group membership commonly uses member.",
+                    "Standard LDAP users default to inetOrgPerson and require cn, sn, and uid.",
+                    (
+                        "Add posixAccount only when POSIX support is requested; the server schema "
+                        "determines its additional required attributes."
+                    ),
+                    "Group object classes and account-state attributes depend on the server schema.",
+                    (
+                        "Group membership uses member for groupOfNames, uniqueMember for "
+                        "groupOfUniqueNames, and memberUid for posixGroup."
+                    ),
+                    (
+                        "Unlock removes pwdAccountLockedTime when the schema exposes it; password "
+                        "resets use userPassword over LDAPS or StartTLS."
+                    ),
                 ),
             ),
             BackendHelp(
                 backend=DirectoryBackend.ACTIVE_DIRECTORY,
                 differences=(
                     "Users and groups use AD object classes; username may mean sAMAccountName or userPrincipalName.",
-                    "Account state uses userAccountControl; AD password changes require LDAPS or StartTLS.",
+                    (
+                        "Creating an AD user requires cn, sAMAccountName, userPrincipalName, and an "
+                        "existing OU/container or the profile Base DN."
+                    ),
+                    (
+                        "Creating an AD group requires an explicit Security or Distribution "
+                        "category and Global, Domain Local, or Universal scope."
+                    ),
+                    (
+                        "Enable/disable toggles the userAccountControl disabled bit; unlock sets "
+                        "lockoutTime to 0."
+                    ),
+                    (
+                        "Password resets use unicodePwd over LDAPS or StartTLS; pwdLastSet=0 "
+                        "requires a change at next logon."
+                    ),
                 ),
             ),
         ),
         safety_constraints=(
             "The local GGUF model proposes structured intents; it cannot execute directory writes.",
             "Mutations require a successful preview, a writable profile, and explicit confirmation.",
+            (
+                "Password writes are blocked over plain LDAP; Active Directory may otherwise "
+                "reject them with WILL_NOT_PERFORM."
+            ),
             "Ambiguous names or attribute changes require clarification rather than an arbitrary choice.",
             "Credential attributes cannot be requested or changed through model-generated intents.",
             "Searches without conditions require an explicit all-entries request; result limits apply.",

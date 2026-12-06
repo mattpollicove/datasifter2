@@ -72,10 +72,13 @@ def test_wrapped_transport_and_model_failures_are_classified(cause, category, co
 
 
 def test_unknown_ldap_code_is_not_misclassified():
-    diagnostic = translate_error(LDAPResultError("server detail", 123))
+    error = LDAPResultError("LDAP operation failed: server detail 00002098: SecErr", 123)
+    diagnostic = translate_error(error)
     assert diagnostic.category is DiagnosticCategory.DIRECTORY
     assert diagnostic.code == "ldap_123"
-    assert "123" in diagnostic.as_text()
+    assert diagnostic.message == str(error)
+    assert "LDAP result code: 123" in diagnostic.as_text()
+    assert "server detail 00002098: SecErr" in diagnostic.as_text()
 
 
 def test_worker_emits_typed_and_copyable_remediation():
@@ -91,3 +94,40 @@ def test_worker_emits_typed_and_copyable_remediation():
     assert diagnostics[0].code == "ldap_49"
     assert "What to do:" in messages[0]
     assert "bind identity" in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "phrase"),
+    [
+        (19, "schema and policy"),
+        (50, "permissions and directory access controls"),
+        (65, "required and permitted attributes"),
+    ],
+)
+def test_worker_shows_common_ldap_remediation(code, phrase):
+    def fail(_cancelled, _progress):
+        raise LDAPResultError("server diagnostic", code)
+
+    worker = DirectoryWorker(fail)
+    messages = []
+    worker.signals.failed.connect(messages.append)
+    worker.run()
+
+    assert len(messages) == 1
+    assert phrase in messages[0]
+
+
+def test_worker_preserves_unhandled_ldap_diagnostic_verbatim():
+    raw_message = "LDAP operation failed: 00002098: SecErr: DSID-00000000"
+
+    def fail(_cancelled, _progress):
+        raise LDAPResultError(raw_message, 123)
+
+    worker = DirectoryWorker(fail)
+    messages = []
+    worker.signals.failed.connect(messages.append)
+    worker.run()
+
+    assert len(messages) == 1
+    assert raw_message in messages[0]
+    assert "LDAP result code: 123" in messages[0]

@@ -10,6 +10,7 @@ from datasifter.datalens import (
     EntryKind,
     ProposedMutationIntent,
     SearchIntent,
+    UpdateProposal,
     prepare_intent,
 )
 from datasifter.datalens.intents import parse_intent_json
@@ -51,6 +52,24 @@ def test_mutation_intent_resolves_to_preview_without_changing_directory(director
     assert directory.read(ADA) is not None
 
 
+def test_update_intent_without_multivalue_operation_asks_instead_of_replacing(directory):
+    resolver = DirectoryResolver(directory.adapter())
+    intent = ProposedMutationIntent(
+        intent="proposed_mutation",
+        mutation=UpdateProposal(
+            operation="update",
+            target=ADA,
+            kind=EntryKind.USER,
+            changes=({"term": "description", "values": ["new value"]},),
+        ),
+    )
+
+    prepared = prepare_intent(intent, resolver)
+
+    assert prepared.plan is None
+    assert prepared.clarifications[0].field == "description.operation"
+
+
 def test_credential_mutation_proposal_becomes_clarification_without_plan(directory):
     resolver = DirectoryResolver(directory.adapter())
     intent = ProposedMutationIntent(
@@ -68,6 +87,26 @@ def test_credential_mutation_proposal_becomes_clarification_without_plan(directo
 
     assert isinstance(prepared, ClarifyIntent)
     assert "explicit entry form" in prepared.question
+
+
+def test_ad_group_intent_passes_explicit_category_and_scope_to_resolver(active_directory):
+    resolver = DirectoryResolver(active_directory.adapter())
+    intent = ProposedMutationIntent(
+        intent="proposed_mutation",
+        mutation=CreateProposal(
+            operation="create",
+            kind=EntryKind.GROUP,
+            name="Engineers",
+            container="Staff",
+            group_category="distribution",
+            group_scope="domain_local",
+        ),
+    )
+
+    prepared = prepare_intent(intent, resolver)
+
+    assert prepared.ready
+    assert prepared.plan.attributes["groupType"] == (4,)
 
 
 def test_empty_search_requires_explicit_all_entries_intent(directory):

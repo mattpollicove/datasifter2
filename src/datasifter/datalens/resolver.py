@@ -23,6 +23,9 @@ from typing import Any
 
 from ldap3.utils.dn import escape_rdn
 
+from datasifter.datalens.adapters.active_directory import (
+    encode_ad_group_type,
+)
 from datasifter.datalens.adapters.base import DirectoryAdapter
 from datasifter.datalens.aliases import ACCOUNT_STATE_TERMS, AliasRegistry, normalize_term
 from datasifter.datalens.dn import InvalidDnError, normalize_dn, rdn_pairs
@@ -30,11 +33,13 @@ from datasifter.datalens.models import (
     AccountState,
     AttributeChange,
     AttributeResolution,
+    ChangeOperation,
     ClarificationOption,
     ClarificationPrompt,
     ClarificationReason,
     CreatePlan,
     DeletePlan,
+    DirectoryBackend,
     DirectoryEntry,
     DryRunResult,
     EntryKind,
@@ -57,6 +62,9 @@ from datasifter.directory.filters import escape_filter_value
 # Attributes read to describe an entry when it is offered as a choice.
 _DESCRIPTIVE_ATTRIBUTES = ("cn", "displayName", "ou", "description", "objectClass")
 _GROUP_CLASSES = ("groupOfNames", "groupOfUniqueNames", "posixGroup", "group")
+_MULTI_VALUED_UPDATE_ATTRIBUTES = frozenset(
+    {"proxyaddresses", "member", "description", "objectclass"}
+)
 _KIND_WORDS = {
     EntryKind.USER: "user",
     EntryKind.GROUP: "group",
@@ -482,6 +490,8 @@ class DirectoryResolver:
         name: str | None,
         *,
         container: str | None = None,
+        group_category: str | None = None,
+        group_scope: str | None = None,
         attributes: Mapping[str, WritableValue | Sequence[WritableValue]] | None = None,
         cancelled: Event | None = None,
     ) -> PreparedMutation:
@@ -506,15 +516,25 @@ class DirectoryResolver:
             )
         word = _KIND_WORDS[kind]
         if not name or not name.strip():
+            name_question = (
+                f"What should the new {word} be called (its cn)?"
+                if kind is EntryKind.USER
+                else f"What should the new {word} be called?"
+            )
             prompts.append(
                 _prompt(
                     ClarificationReason.MISSING_INFORMATION,
-                    f"What should the new {word} be called?",
+                    name_question,
                     field="name",
                 )
             )
+        container_question = (
+            "Which target organizational unit or profile Base DN should hold the new user?"
+            if kind is EntryKind.USER
+            else f"Where should the new {word} be created?"
+        )
         parent = self._container(
-            container, f"Where should the new {word} be created?", prompts, cancelled
+            container, container_question, prompts, cancelled
         )
         if kind is EntryKind.CONTAINER:
             classes, naming = ("top", "organizationalUnit"), "ou"
@@ -526,10 +546,74 @@ class DirectoryResolver:
         # lists a group's members.
         shape = DirectoryEntry(dn="cn=pending", attributes={"objectClass": classes})
         resolved = self._assignments(attributes or {}, shape, prompts, cancelled)
+        if kind is EntryKind.GROUP and self.adapter.backend is DirectoryBackend.ACTIVE_DIRECTORY:
+            if any(
+                str(attribute).casefold() == "grouptype"
+                for attribute in (attributes or {})
+            ):
+                prompts.append(
+                    _prompt(
+                        ClarificationReason.UNSUPPORTED_REQUEST,
+                        "Do not provide a raw groupType value; choose the group category and "
+                        "scope instead.",
+                        field="groupType",
+                    )
+                )
+            category = group_category.casefold() if group_category else None
+            scope = group_scope.casefold().replace(" ", "_") if group_scope else None
+            categories = ("security", "distribution")
+            scopes = ("global", "domain_local", "universal")
+            if category not in categories:
+                prompts.append(
+                    _prompt(
+                        ClarificationReason.MISSING_INFORMATION,
+                        "Should this Active Directory group be Security or Distribution?",
+                        field="group_category",
+                        options=(
+                            ClarificationOption(value="security", label="Security"),
+                            ClarificationOption(value="distribution", label="Distribution"),
+                        ),
+                    )
+                )
+            if scope not in scopes:
+                prompts.append(
+                    _prompt(
+                        ClarificationReason.MISSING_INFORMATION,
+                        "Which Active Directory group scope should be used?",
+                        field="group_scope",
+                        options=tuple(
+                            ClarificationOption(
+                                value=value,
+                                label=value.replace("_", " ").title(),
+                            )
+                            for value in scopes
+                        ),
+                    )
+                )
+            if category in categories and scope in scopes:
+                resolved["groupType"] = (
+                    encode_ad_group_type(category, scope),
+                )
         if prompts or parent is None or not name:
             return PreparedMutation(clarifications=tuple(prompts))
 
-        if not any(key.casefold() == "objectclass" for key in resolved):
+        object_class_key = next(
+            (key for key in resolved if key.casefold() == "objectclass"), None
+        )
+        if kind is EntryKind.USER and self.adapter.backend is DirectoryBackend.STANDARD_LDAP:
+            requested_classes = resolved.get(object_class_key, ()) if object_class_key else ()
+            combined_classes = (*classes, *requested_classes)
+            unique_classes: list[WritableValue] = []
+            seen_classes: set[str] = set()
+            for object_class in combined_classes:
+                folded = str(object_class).casefold()
+                if folded not in seen_classes:
+                    unique_classes.append(object_class)
+                    seen_classes.add(folded)
+            if object_class_key is not None:
+                del resolved[object_class_key]
+            resolved["objectClass"] = tuple(unique_classes)
+        elif object_class_key is None:
             resolved = {"objectClass": classes, **resolved}
         plan = CreatePlan(dn=f"{naming}={escape_rdn(name.strip())},{parent}", attributes=resolved)
         preview = self.adapter.execute(plan, cancelled=cancelled).preview
@@ -556,10 +640,35 @@ class DirectoryResolver:
             attribute = self._attribute_to_change(change.term, entry, prompts, cancelled)
             if attribute is None:
                 continue
+            if change.operation is None and (
+                base_attribute_name(attribute).casefold() in _MULTI_VALUED_UPDATE_ATTRIBUTES
+            ):
+                prompts.append(
+                    _prompt(
+                        ClarificationReason.MISSING_INFORMATION,
+                        f"For multi-valued {attribute}, should I add value(s), remove "
+                        "specific value(s), or replace all values?",
+                        field=f"{attribute}.operation",
+                        options=(
+                            ClarificationOption(value="add", label="Add value(s)"),
+                            ClarificationOption(
+                                value="delete", label="Remove specific value(s)"
+                            ),
+                            ClarificationOption(
+                                value="replace", label="Replace all values"
+                            ),
+                        ),
+                    )
+                )
+                continue
             values = self._values(attribute, change.values, change.term, prompts, cancelled)
             if values is not None:
                 resolved.append(
-                    AttributeChange(attribute=attribute, operation=change.operation, values=values)
+                    AttributeChange(
+                        attribute=attribute,
+                        operation=change.operation or ChangeOperation.REPLACE,
+                        values=values,
+                    )
                 )
         if prompts or entry is None:
             return PreparedMutation(clarifications=tuple(prompts))
@@ -613,6 +722,98 @@ class DirectoryResolver:
                 )
             )
         return self._previewed(UpdatePlan(dn=entry.dn, changes=(change,)), cancelled)
+
+    def prepare_unlock_account(
+        self, target: str, *, cancelled: Event | None = None
+    ) -> PreparedMutation:
+        """Plan an account unlock using the mechanism supported by this directory."""
+        prompts: list[ClarificationPrompt] = []
+        entry = self._target(target, EntryKind.USER, prompts, cancelled)
+        if entry is None:
+            return PreparedMutation(clarifications=tuple(prompts))
+        adapter = self.adapter
+        attributes = adapter.known_attributes(
+            adapter.account_status_attributes, cancelled=cancelled
+        )
+        current = adapter.get_entry(
+            entry.dn, attributes or ("1.1",), cancelled=cancelled
+        )
+        change = (
+            adapter.account_unlock_change(current, cancelled=cancelled)
+            if current is not None
+            else None
+        )
+        if change is None:
+            return PreparedMutation(
+                clarifications=(
+                    _prompt(
+                        ClarificationReason.UNSUPPORTED_REQUEST,
+                        f"{entry.dn} is not marked locked, or this directory does not expose "
+                        "a supported account-unlock attribute.",
+                        field="state",
+                    ),
+                )
+            )
+        return self._previewed(UpdatePlan(dn=entry.dn, changes=(change,)), cancelled)
+
+    def prepare_password_reset(
+        self,
+        target: str,
+        new_password: str,
+        *,
+        force_change: bool = False,
+        cancelled: Event | None = None,
+    ) -> PreparedMutation:
+        """Plan a backend-specific password reset; only Active Directory has pwdLastSet."""
+        if not new_password:
+            return PreparedMutation(
+                clarifications=(
+                    _prompt(
+                        ClarificationReason.MISSING_INFORMATION,
+                        "Enter a new password before resetting the account password.",
+                        field="new_password",
+                    ),
+                )
+            )
+        if force_change and self.adapter.backend is not DirectoryBackend.ACTIVE_DIRECTORY:
+            return PreparedMutation(
+                clarifications=(
+                    _prompt(
+                        ClarificationReason.UNSUPPORTED_REQUEST,
+                        "Force change at next logon is only supported for Active Directory "
+                        "through pwdLastSet.",
+                        field="force_change",
+                    ),
+                )
+            )
+        prompts: list[ClarificationPrompt] = []
+        entry = self._target(target, EntryKind.USER, prompts, cancelled)
+        if entry is None:
+            return PreparedMutation(clarifications=tuple(prompts))
+
+        attribute = (
+            "unicodePwd"
+            if self.adapter.backend is DirectoryBackend.ACTIVE_DIRECTORY
+            else "userPassword"
+        )
+        changes = [
+            AttributeChange(
+                attribute=attribute,
+                operation=ChangeOperation.REPLACE,
+                values=(new_password,),
+            )
+        ]
+        if force_change:
+            changes.append(
+                AttributeChange(
+                    attribute="pwdLastSet",
+                    operation=ChangeOperation.REPLACE,
+                    values=(0,),
+                )
+            )
+        return self._previewed(
+            UpdatePlan(dn=entry.dn, changes=tuple(changes)), cancelled
+        )
 
     def prepare_delete(
         self,
@@ -706,11 +907,32 @@ class DirectoryResolver:
     ) -> str | None:
         """Return the DN of the named container, or ask where, listing those that exist."""
         if reference and reference.strip():
+            profile_base_dn = self._as_dn(self.adapter.base_dn)
+            requested_dn = self._as_dn(reference)
+            if (
+                profile_base_dn is not None
+                and requested_dn is not None
+                and requested_dn.casefold() == profile_base_dn.casefold()
+            ):
+                return profile_base_dn
             found = self.resolve_entry(
                 reference, kind=EntryKind.CONTAINER, field="container", cancelled=cancelled
             )
             if isinstance(found, ClarificationPrompt):
                 prompts.append(found)
+                return None
+            if not any(
+                found.has_object_class(object_class)
+                for object_class, _attribute in self.adapter.container_classes
+            ):
+                prompts.append(
+                    _prompt(
+                        ClarificationReason.UNSUPPORTED_REQUEST,
+                        f"{found.dn} is not a valid target container. Choose an organizational "
+                        "unit or the profile Base DN.",
+                        field="container",
+                    )
+                )
                 return None
             return found.dn
         attributes = self.adapter.known_attributes(_DESCRIPTIVE_ATTRIBUTES, cancelled=cancelled)
@@ -728,12 +950,23 @@ class DirectoryResolver:
         choices = existing("(objectClass=organizationalUnit)") or existing(
             self.adapter.container_filter()
         )
+        options = [self._entry_option(entry) for entry in choices]
+        profile_base_dn = self._as_dn(self.adapter.base_dn)
+        if profile_base_dn and all(
+            option.value.casefold() != profile_base_dn.casefold() for option in options
+        ):
+            options.append(
+                ClarificationOption(
+                    value=profile_base_dn,
+                    label=f"Profile Base DN - {profile_base_dn}",
+                )
+            )
         prompts.append(
             _prompt(
                 ClarificationReason.MISSING_INFORMATION,
                 question,
                 field="container",
-                options=[self._entry_option(entry) for entry in choices],
+                options=options,
             )
         )
         return None

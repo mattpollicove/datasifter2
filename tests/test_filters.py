@@ -2,6 +2,7 @@ import pytest
 
 from datasifter.directory.filters import (
     FilterSyntaxError,
+    escape_filter_value,
     schema_context,
     structured_filter,
     validate_filter,
@@ -14,10 +15,12 @@ from datasifter.directory.filters import (
         "(objectClass=person)",
         "(&(objectClass=person)(uid=jdoe))",
         "(!(uid=*))",
+        "(cn=ad*)",
         "(uid>=100)",
         "(cn:caseExactMatch:=Jane)",
         "(:1.2.3.4:=value)",
         r"(cn=Jane\20Doe)",
+        r"(cn=escaped\00nul)",
         "(cn=)",
     ],
 )
@@ -37,11 +40,29 @@ def test_accepts_valid_filter_structures(expression):
         "(!(uid=*)(cn=Jane))",
         "(invalid attr=value)",
         r"(cn=bad\z0)",
+        "(cn=raw\x00nul)",
+        "(cn>=a*b)",
+        "(cn~=a*b)",
     ],
 )
 def test_rejects_invalid_filter_structures(expression):
     with pytest.raises(FilterSyntaxError):
         validate_filter(expression)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("*", r"\2a"),
+        ("(", r"\28"),
+        (")", r"\29"),
+        ("\\", r"\5c"),
+        ("\x00", r"\00"),
+        ("a*()\\\x00z", r"a\2a\28\29\5c\00z"),
+    ],
+)
+def test_escape_filter_value_escapes_rfc4515_specials(value, expected):
+    assert escape_filter_value(value) == expected
 
 
 def test_schema_context_contains_only_structural_metadata():
@@ -125,6 +146,14 @@ def test_search_phrasing_preserves_the_complete_value(request_text, expected):
             'show user "matt*(p)"',
             ["objectClass", "cn", "uid"],
             r"(&(objectClass=person)(|(cn=matt\2a\28p\29)(uid=matt\2a\28p\29)))",
+        ),
+        (
+            'show user "a*(b)\\c\x00"',
+            ["objectClass", "cn", "uid"],
+            (
+                r"(&(objectClass=person)(|(cn=a\2a\28b\29\5cc\00)"
+                r"(uid=a\2a\28b\29\5cc\00)))"
+            ),
         ),
     ],
 )

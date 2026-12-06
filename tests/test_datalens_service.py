@@ -53,9 +53,12 @@ def test_create_review_handles_server_generated_naming_attribute(directory, tmp_
     adapter = directory.adapter()
     resolver = DirectoryResolver(adapter)
     details = (
-        {"sam account name": "newlensuser"}
+        {
+            "sam account name": "newlensuser",
+            "user principal name": "newlensuser@example.test",
+        }
         if directory.backend.value == "active_directory"
-        else {"last name": "User"}
+        else {"last name": "User", "uid": "newlensuser"}
     )
     prepared = resolver.prepare_create(
         EntryKind.USER, "New Lens User", container="ou=People,dc=test", attributes=details

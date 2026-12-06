@@ -162,11 +162,23 @@ def translate_error(error: Exception) -> ActionableDiagnostic:
             context = str(error) if isinstance(error, LDAPImportError) else ""
             return ActionableDiagnostic(category, f"ldap_{code}", message, steps, context)
         if code is not None:
+            diagnostic = (
+                current.diagnostic_message
+                if isinstance(current, LDAPResultError)
+                else str(current)
+            )
             return ActionableDiagnostic(
                 DiagnosticCategory.DIRECTORY, f"ldap_{code}",
-                f"The directory returned LDAP result code {code}.",
+                diagnostic,
                 ("Consult the directory server's documentation and logs for this result code.",),
-                str(error) if isinstance(error, LDAPImportError) else "",
+                "\n\n".join(
+                    part
+                    for part in (
+                        f"LDAP result code: {code}",
+                        str(error) if isinstance(error, LDAPImportError) else "",
+                    )
+                    if part
+                ),
             )
         if isinstance(current, (CertificateTrustError, ssl.SSLError)):
             return ActionableDiagnostic(

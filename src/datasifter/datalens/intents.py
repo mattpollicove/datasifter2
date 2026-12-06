@@ -39,6 +39,8 @@ class CreateProposal(DataLensModel):
     kind: EntryKind = EntryKind.ANY
     name: str | None = None
     container: str | None = None
+    group_category: Literal["security", "distribution"] | None = None
+    group_scope: Literal["global", "domain_local", "universal"] | None = None
     attributes: dict[str, WritableValue | tuple[WritableValue, ...]] = Field(
         default_factory=dict
     )
@@ -183,6 +185,8 @@ def prepare_intent(
             proposal.kind,
             proposal.name,
             container=proposal.container,
+            group_category=proposal.group_category,
+            group_scope=proposal.group_scope,
             attributes=proposal.attributes,
             cancelled=cancelled,
         )

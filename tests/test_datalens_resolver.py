@@ -14,6 +14,7 @@ from datasifter.datalens import (
     AliasRegistry,
     AttributeConcept,
     AttributeResolution,
+    ChangeOperation,
     ClarificationPrompt,
     ClarificationReason,
     CreatePlan,
@@ -334,6 +335,12 @@ def test_search_conditions_become_a_runnable_spec(directory):
     assert prepared.spec.size_limit == 5
     assert [entry.dn for entry in adapter.search_entries(prepared.spec).entries] == [ADA]
 
+    literal_value = "a*(b)\\c\x00"
+    literal = resolver.prepare_search(
+        [SearchCondition(term="cn", operator="equals", value=literal_value)]
+    )
+    assert literal.spec.filter == r"(cn=a\2a\28b\29\5cc\00)"
+
     def found(conditions, **options) -> list[str]:
         spec = resolver.prepare_search(conditions, **options).spec
         return sorted(entry.dn for entry in adapter.search_entries(spec).entries)
@@ -430,7 +437,11 @@ def test_create_asks_for_what_cannot_be_assumed(directory):
         "ou=People,dc=test",
         "ou=Staff,dc=test",
         "ou=Team,ou=People,dc=test",
+        "dc=test",
     }
+    no_name = resolver.prepare_create(EntryKind.USER, None, container="People")
+    assert no_name.clarifications[0].field == "name"
+    assert "cn" in no_name.clarifications[0].question
 
     unclear = resolver.prepare_create(
         EntryKind.USER, "Grace Hopper", container="Nowhere",
@@ -446,7 +457,7 @@ def test_create_asks_for_what_cannot_be_assumed(directory):
 
 
 def test_create_standard_user_asks_for_required_attributes_then_applies(standard):
-    adapter = standard.adapter()
+    adapter = standard.adapter(transport="ldaps")
     resolver = DirectoryResolver(adapter)
     details = {"E-mail": "grace@example.com", "mail": "g.hopper@example.com",
                "reports to": "Ada", "password": "open-sesame"}
@@ -455,14 +466,20 @@ def test_create_standard_user_asks_for_required_attributes_then_applies(standard
         EntryKind.USER, "Hopper, Grace", container="People", attributes=details
     )
     assert not incomplete.ready
-    (question,) = incomplete.clarifications
-    assert (question.reason, question.field) == (ClarificationReason.MISSING_INFORMATION, "sn")
-    assert question.question.endswith("What should the last name (sn) be?")
+    assert {question.field for question in incomplete.clarifications} == {"sn", "uid"}
+    assert all(
+        question.reason is ClarificationReason.MISSING_INFORMATION
+        for question in incomplete.clarifications
+    )
+    assert any(
+        question.question.endswith("What should the last name (sn) be?")
+        for question in incomplete.clarifications
+    )
     assert errors(incomplete) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
 
     prepared = resolver.prepare_create(
         EntryKind.USER, "Hopper, Grace", container="People",
-        attributes={**details, "last name": "Hopper"},
+        attributes={**details, "last name": "Hopper", "uid": "gracehopper"},
     )
     assert prepared.ready and isinstance(prepared.plan, CreatePlan)
     # The comma in the name is escaped, and two terms for one attribute are combined.
@@ -479,6 +496,67 @@ def test_create_standard_user_asks_for_required_attributes_then_applies(standard
     assert result.applied
     stored = standard.read(prepared.plan.dn)
     assert stored["sn"] == [b"Hopper"] and stored["manager"] == [ADA.encode()]
+
+
+def test_standard_user_can_request_posix_account_extension(standard):
+    resolver = DirectoryResolver(standard.adapter())
+    details = {
+        "objectClass": ["posixAccount"],
+        "uid": "ghopper",
+        "last name": "Hopper",
+    }
+
+    incomplete = resolver.prepare_create(
+        EntryKind.USER, "Grace Hopper", container="People", attributes=details
+    )
+    assert not incomplete.ready and incomplete.plan is not None
+    classes = {value.casefold() for value in incomplete.plan.attributes["objectClass"]}
+    assert {"inetorgperson", "posixaccount"} <= classes
+    assert {"uidNumber", "gidNumber", "homeDirectory"} <= {
+        prompt.field for prompt in incomplete.clarifications
+    }
+
+    complete = resolver.prepare_create(
+        EntryKind.USER,
+        "Grace Hopper",
+        container="People",
+        attributes={
+            **details,
+            "uidNumber": 1000,
+            "gidNumber": 1000,
+            "homeDirectory": "/home/ghopper",
+        },
+    )
+    assert complete.ready
+    assert {"inetorgperson", "posixaccount"} <= {
+        value.casefold() for value in complete.plan.attributes["objectClass"]
+    }
+
+
+@pytest.mark.parametrize("backend", (STANDARD, AD))
+def test_create_accepts_profile_base_dn_and_rejects_user_as_parent(make_directory, backend):
+    from datalens_support import ADA
+
+    resolver = DirectoryResolver(make_directory(backend).adapter())
+    attributes = (
+        {"last name": "User", "uid": "baseuser"}
+        if backend is STANDARD
+        else {"sam account name": "baseuser", "user principal name": "baseuser@example.test"}
+    )
+
+    at_base = resolver.prepare_create(
+        EntryKind.USER, "Base User", container="dc=test", attributes=attributes
+    )
+    assert at_base.ready
+    assert at_base.plan.dn == "cn=Base User,dc=test"
+
+    invalid_parent = resolver.prepare_create(
+        EntryKind.USER, "Child User", container=ADA, attributes=attributes
+    )
+    assert invalid_parent.plan is None
+    assert [(prompt.reason, prompt.field) for prompt in invalid_parent.clarifications] == [
+        (ClarificationReason.UNSUPPORTED_REQUEST, "container")
+    ]
 
 
 def test_create_standard_group_uses_the_member_attribute_of_its_class(standard):
@@ -501,10 +579,13 @@ def test_create_active_directory_user_and_group(active_directory):
     resolver = DirectoryResolver(adapter)
 
     no_login = resolver.prepare_create(EntryKind.USER, "Grace Hopper", container="People")
-    assert [prompt.field for prompt in no_login.clarifications] == ["sAMAccountName"]
+    assert [prompt.field for prompt in no_login.clarifications] == [
+        "sAMAccountName",
+        "userPrincipalName",
+    ]
     assert "pre-Windows 2000 logon name" in no_login.clarifications[0].question
-    # The preview itself is allowed; the question is about a generated login name.
-    assert no_login.preview.can_apply and not no_login.ready
+    assert no_login.preview is not None and not no_login.preview.can_apply
+    assert not no_login.ready
 
     vague = resolver.prepare_create(
         EntryKind.USER, "Grace Hopper", container="People", attributes={"username": "ghopper"}
@@ -513,17 +594,58 @@ def test_create_active_directory_user_and_group(active_directory):
 
     user = resolver.prepare_create(
         EntryKind.USER, "Grace Hopper", container="People",
-        attributes={"sam account name": "ghopper", "department": "Navy"},
+        attributes={
+            "sam account name": "ghopper",
+            "user principal name": "ghopper@example.test",
+            "department": "Navy",
+        },
     )
     assert user.ready and warnings(user) == {IssueCode.ACCOUNT_STATE}
     assert user.plan.attributes["department"] == ("Navy",)
 
-    group = resolver.prepare_create(
+    missing_group_type = resolver.prepare_create(
         EntryKind.GROUP, "Engineers", container="Staff", attributes={"members": ["Ada"]}
+    )
+    assert [prompt.field for prompt in missing_group_type.clarifications] == [
+        "group_category",
+        "group_scope",
+    ]
+    assert [option.value for option in missing_group_type.clarifications[0].options] == [
+        "security",
+        "distribution",
+    ]
+    assert [option.value for option in missing_group_type.clarifications[1].options] == [
+        "global",
+        "domain_local",
+        "universal",
+    ]
+    raw_group_type = resolver.prepare_create(
+        EntryKind.GROUP,
+        "Engineers",
+        container="Staff",
+        group_category="security",
+        group_scope="global",
+        attributes={"groupType": -2147483646},
+    )
+    assert raw_group_type.plan is None
+    assert any(
+        prompt.reason is ClarificationReason.UNSUPPORTED_REQUEST
+        and prompt.field == "groupType"
+        for prompt in raw_group_type.clarifications
+    )
+
+    group = resolver.prepare_create(
+        EntryKind.GROUP,
+        "Engineers",
+        container="Staff",
+        group_category="security",
+        group_scope="global",
+        attributes={"members": ["Ada"]},
     )
     assert group.ready and group.plan.dn == "cn=Engineers,ou=Staff,dc=test"
     assert group.plan.attributes["objectClass"] == ("top", "group")
     assert group.plan.attributes["member"] == (ADA,)
+    assert group.plan.attributes["groupType"] == (-2147483646,)
 
     unit = resolver.prepare_create(EntryKind.CONTAINER, "Labs", container="dc=test")
     assert unit.ready and unit.plan.dn == "ou=Labs,dc=test"
@@ -563,6 +685,43 @@ def test_update_resolves_target_terms_and_references(directory):
 
     by_name = resolver.prepare_update("Ada", [{"term": "manager", "values": "Grace Hopper"}])
     assert by_name.plan.changes[0].values == (GRACE,)
+
+
+def test_multivalued_update_requires_an_explicit_operation(directory):
+    resolver = DirectoryResolver(directory.adapter())
+
+    prepared = resolver.prepare_update(
+        "Ada",
+        [{"term": "description", "values": "Pioneer"}],
+        kind=EntryKind.USER,
+    )
+
+    assert not prepared.ready and prepared.plan is None
+    prompt = prepared.clarifications[0]
+    assert prompt.reason is ClarificationReason.MISSING_INFORMATION
+    assert prompt.field == "description.operation"
+    assert [(option.value, option.label) for option in prompt.options] == [
+        ("add", "Add value(s)"),
+        ("delete", "Remove specific value(s)"),
+        ("replace", "Replace all values"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    (ChangeOperation.ADD, ChangeOperation.DELETE, ChangeOperation.REPLACE),
+)
+def test_explicit_multivalued_update_operation_is_retained(directory, operation):
+    resolver = DirectoryResolver(directory.adapter())
+
+    prepared = resolver.prepare_update(
+        "Ada",
+        [{"term": "description", "operation": operation.value, "values": "Pioneer"}],
+        kind=EntryKind.USER,
+    )
+
+    assert prepared.ready
+    assert prepared.plan.changes[0].operation is operation
 
 
 def test_update_collects_every_open_question(directory):
@@ -623,6 +782,89 @@ def test_active_directory_account_is_disabled_through_account_control(active_dir
     assert reasons(resolver.prepare_account_state("Ada", AccountState.ENABLED)) == [
         ClarificationReason.UNSUPPORTED_REQUEST
     ]
+
+
+def test_backend_specific_account_unlock(directory):
+    dn = "cn=Locked,ou=People,dc=test"
+    attributes = directory.person("Locked")
+    if directory.backend is AD:
+        attributes.update({"userAccountControl": "66048", "lockoutTime": "133800000000000000"})
+    else:
+        attributes["pwdAccountLockedTime"] = "20260101000000Z"
+    directory.add(dn, attributes)
+
+    adapter = directory.adapter()
+    resolver = DirectoryResolver(adapter)
+    prepared = resolver.prepare_unlock_account("Locked")
+
+    assert prepared.ready
+    change = prepared.plan.changes[0]
+    if directory.backend is AD:
+        assert (change.attribute, change.operation, change.values) == (
+            "lockoutTime", ChangeOperation.REPLACE, (0,)
+        )
+    else:
+        assert (change.attribute.casefold(), change.operation, change.values) == (
+            "pwdaccountlockedtime", ChangeOperation.DELETE, ()
+        )
+    adapter.execute(prepared.plan, dry_run=False, confirmed=True)
+    result = directory.read(dn)
+    assert result is not None
+    if directory.backend is AD:
+        assert result["lockoutTime"] == [b"0"]
+    else:
+        assert "pwdAccountLockedTime" not in result
+
+
+def test_password_reset_plans_use_backend_attributes_and_tls(directory):
+    adapter = directory.adapter(transport="ldaps")
+    resolver = DirectoryResolver(adapter)
+    force_change = directory.backend is AD
+
+    prepared = resolver.prepare_password_reset(
+        "Ada", "Do-not-log-this-secret", force_change=force_change
+    )
+
+    assert prepared.ready and prepared.plan is not None
+    assert "Do-not-log-this-secret" not in prepared.model_dump_json() + repr(prepared)
+    changes = {change.attribute: change.values for change in prepared.plan.changes}
+    if directory.backend is AD:
+        assert changes == {
+            "unicodePwd": ("Do-not-log-this-secret",),
+            "pwdLastSet": (0,),
+        }
+    else:
+        assert changes == {"userPassword": ("Do-not-log-this-secret",)}
+    adapter.execute(prepared.plan, dry_run=False, confirmed=True)
+    stored = directory.read("cn=Ada,ou=People,dc=test")
+    assert stored is not None
+    if directory.backend is AD:
+        from datasifter.datalens.adapters.active_directory import encode_unicode_pwd
+
+        assert stored["unicodePwd"] == [encode_unicode_pwd("Do-not-log-this-secret")]
+        assert stored["pwdLastSet"] == [b"0"]
+    else:
+        assert stored["userPassword"] == [b"Do-not-log-this-secret"]
+
+
+def test_password_reset_over_plain_ldap_is_blocked_by_preview(directory):
+    prepared = DirectoryResolver(directory.adapter()).prepare_password_reset(
+        "Ada", "Do-not-send-in-plain-text"
+    )
+
+    assert not prepared.ready
+    assert errors(prepared) == {IssueCode.INSECURE_TRANSPORT}
+    assert "WILL_NOT_PERFORM" in prepared.preview.issues[0].message
+
+
+def test_standard_ldap_does_not_assume_force_change_support(standard):
+    prepared = DirectoryResolver(standard.adapter(transport="ldaps")).prepare_password_reset(
+        "Ada", "new-password", force_change=True
+    )
+
+    assert not prepared.ready and prepared.preview is None
+    assert reasons(prepared) == [ClarificationReason.UNSUPPORTED_REQUEST]
+    assert "only supported for Active Directory" in prepared.clarifications[0].question
 
 
 def test_delete_asks_before_removing_a_subtree(directory):

@@ -136,9 +136,32 @@ def test_local_model_prompt_contains_schema_but_not_row_values(tmp_path, monkeyp
     assert "".join(streamed) == result
     assert "person" in prompts[0]
     assert "uid" in prompts[0]
+    assert r"\2a" in prompts[0]
+    assert "NUL" in prompts[0]
     assert "secret employee value" not in prompts[0]
     assert "(ou:dn:=" in prompts[0]
     assert "=*X*" in prompts[0]
+
+
+def test_intent_prompt_requires_explicit_multivalued_update_operations():
+    prompt = LlamaCppFilterGenerator._intent_prompt(
+        "update proxyAddresses", ["user"], ["proxyAddresses", "member", "description", "objectClass"]
+    )
+
+    assert "delete for specified existing values" in prompt
+    assert "replace only when all existing values" in prompt
+    assert "never assume replace for a multi-valued attribute" in prompt
+
+
+def test_intent_prompt_does_not_invent_ad_group_category_or_scope():
+    prompt = LlamaCppFilterGenerator._intent_prompt(
+        "create a global security group",
+        ["group"],
+        ["cn", "groupType"],
+    )
+
+    assert "never invent a group category or scope" in prompt
+    assert "group_category" in prompt and "group_scope" in prompt
 
 
 def test_model_hash_mismatch_is_rejected_before_loading_model(tmp_path):
@@ -365,7 +388,10 @@ def test_model_aliases_are_mapped_to_schema_names(tmp_path, monkeypatch, model_o
     assert generator.generate_filter("entries not matching", ["person"], LAB_ATTRIBUTES) == expected
 
 
-@pytest.mark.parametrize("model_output", ["(fax=316)(phone=316)", "(color=blue)"])
+@pytest.mark.parametrize(
+    "model_output",
+    ["(fax=316)(phone=316)", "(color=blue)", "(cn=raw\x00nul)"],
+)
 def test_unusable_model_output_is_reported(tmp_path, monkeypatch, model_output):
     model_path = tmp_path / "model.gguf"
     model_path.write_bytes(b"GGUFtest model")

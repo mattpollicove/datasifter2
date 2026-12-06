@@ -30,6 +30,7 @@ from datasifter.ui.about_dialog import GITHUB_ISSUES_URL, AboutDialog
 from datasifter.ui.main_window import (
     AttributeValueDelegate,
     CommandReviewDialog,
+    DirectoryCountDialog,
     LDAPFilterHighlighter,
     MainWindow,
     ProfileDialog,
@@ -44,6 +45,7 @@ def test_ui_displays_current_build_version(qtbot, tmp_path):
     assert window.windowTitle() == f"DataSifter 2.0 - v{__version__} ({build_label()})"
     assert build_label().startswith("source 20")
     assert window.version_label.text() == f"Version {__version__}"
+    assert window.directory_status_label.text() == "Directory: not connected"
     assert window.model_status_label.text() == "Model: no model chosen"
     window.statusBar().showMessage("Operation failed")
     assert window.version_label.text() == f"Version {__version__}"
@@ -65,6 +67,66 @@ def test_status_bar_shows_selected_model_and_load_state(qtbot, tmp_path):
     window._loaded_model = (preferences.model_path, preferences.model_sha256, object())
     window._refresh_model_status()
     assert window.model_status_label.text() == "Model: approved.gguf (loaded)"
+    window.close()
+
+
+@pytest.mark.parametrize("window_width", (700, 1024))
+def test_long_connected_profile_name_wraps_in_workbench(qtbot, tmp_path, window_width):
+    from PyQt6.QtCore import Qt
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window.resize(window_width, 600)
+    profile_name = "LongDirectoryProfileNameWithoutSpaces" * 12
+    profile = DirectoryProfile(name=profile_name, host="ldap.test")
+    window.configuration.profiles.append(profile)
+    window._refresh_profiles()
+    window._active_profile = profile
+    window._connecting = False
+    window._update_directory_status_bar()
+    window.show()
+    qtbot.wait(50)
+
+    label = window.directory_status_label
+    assert label.parentWidget() is window.tabs.widget(0)
+    assert label.wordWrap()
+    assert label.text() == f"Directory: {profile_name}"
+    assert label.height() > label.fontMetrics().height()
+    assert window.directory_status_bar_label.text() == label.text()
+    assert window.directory_status_bar_label.toolTip() == label.text()
+    assert (
+        window.profiles.itemData(0, Qt.ItemDataRole.ToolTipRole)
+        == window.profiles.currentText()
+    )
+    assert window.profiles.toolTip() == window.profiles.currentText()
+    window.close()
+
+
+def test_status_bar_marks_read_only_profile_and_clears_on_disconnect(qtbot, tmp_path):
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    profile = DirectoryProfile(
+        name="Restricted directory", host="ldap.test", read_only=True
+    )
+    window._active_profile = profile
+    window._connecting = False
+
+    window._update_directory_status_bar()
+
+    assert window.directory_status_bar_label.text() == (
+        "Directory: Restricted directory [Read-Only]"
+    )
+    assert window.directory_status_bar_label.toolTip() == (
+        "Directory: Restricted directory [Read-Only]"
+    )
+
+    profile.read_only = False
+    window._update_directory_status_bar()
+    assert window.directory_status_bar_label.text() == "Directory: Restricted directory"
+
+    window._active_profile = None
+    window._update_directory_status_bar()
+    assert window.directory_status_bar_label.text() == "Directory: not connected"
     window.close()
 
 
@@ -109,6 +171,32 @@ def test_data_lens_help_menu_opens_copyable_catalog(qtbot, tmp_path, monkeypatch
     assert seen[0][0] == "Data Lens help"
     assert "Attribute aliases" in seen[0][1]
     assert "explicit confirmation" in seen[0][1]
+    window.close()
+
+
+def test_help_guide_menu_opens_separate_dialog(qtbot, tmp_path, monkeypatch):
+    opened = []
+
+    class FakeHelpGuideDialog:
+        def __init__(self, parent):
+            self.parent = parent
+
+        def exec(self):
+            opened.append(self)
+
+    monkeypatch.setattr(main_window_module, "HelpGuideDialog", FakeHelpGuideDialog)
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    help_menu = next(
+        action.menu() for action in window.menuBar().actions() if action.text() == "Help"
+    )
+    labels = [action.text() for action in help_menu.actions()]
+
+    next(action for action in help_menu.actions() if action.text() == "Help Guide...").trigger()
+
+    assert "Data Lens help..." in labels
+    assert len(opened) == 1
+    assert opened[0].parent is window
     window.close()
 
 
@@ -373,6 +461,223 @@ def test_export_selected_entry_writes_validated_ldif(qtbot, tmp_path, monkeypatc
     window.close()
 
 
+def test_export_selected_entry_rejects_dn_outside_profile_scope(qtbot, tmp_path, monkeypatch):
+    profile = DirectoryProfile(name="Writable", host="ldap.test", base_dn="dc=test")
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window._active_profile = profile
+    window._selected_dn = "cn=Alice,dc=outside"
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda _parent, title, text: warnings.append((title, text))
+    )
+
+    window._export_selected_ldif()
+
+    assert warnings
+    assert warnings[0][0] == "Invalid directory location"
+    assert "configured profile Base DN" in warnings[0][1]
+    window.close()
+
+
+def test_search_result_export_actions_require_a_displayed_search(qtbot, tmp_path):
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+
+    assert all(not action.isEnabled() for action in window.export_search_results_actions.values())
+    window._active_profile = DirectoryProfile(
+        name="Writable", host="ldap.test", base_dn="dc=test"
+    )
+    window._refresh_connection_controls()
+    assert all(not action.isEnabled() for action in window.export_search_results_actions.values())
+
+    window._show_directory(
+        [{"dn": "cn=Alice,dc=test", "attributes": {"cn": ["Alice"]}}],
+        root_dn="dc=test",
+    )
+    assert all(not action.isEnabled() for action in window.export_search_results_actions.values())
+
+    window._show_directory(
+        [{"dn": "cn=Alice,dc=test", "attributes": {"cn": ["Alice"]}}],
+        root_dn="dc=test",
+        search_results=True,
+    )
+    assert all(action.isEnabled() for action in window.export_search_results_actions.values())
+    window.close()
+
+
+def test_export_search_results_csv_preserves_arrays_and_display_formatting(
+    qtbot, tmp_path, monkeypatch
+):
+    import csv
+    import json
+    from uuid import UUID
+
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QTreeWidgetItem
+
+    profile = DirectoryProfile(name="Writable", host="ldap.test", base_dn="dc=test")
+    target = tmp_path / "search-results.csv"
+    guid = UUID("00112233-4455-6677-8899-aabbccddeeff").bytes_le
+    sid = (
+        b"\x01\x02"
+        + (5).to_bytes(6, "big")
+        + (21).to_bytes(4, "little")
+        + (99).to_bytes(4, "little")
+    )
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window._active_profile = profile
+    window.operational_toggle.setChecked(True)
+    window._show_directory(
+        [
+            {
+                "dn": "cn=Alice,dc=test",
+                "attributes": {
+                    "cn": ["Alice"],
+                    "member": ["cn=Bob,dc=test", "cn=Carol,dc=test"],
+                    "objectGUID": [guid],
+                    "objectSid": [sid],
+                    "thumbnailPhoto": [b"\x00\xff"],
+                    "whenCreated": ["20261206173930Z"],
+                },
+            },
+            {"dn": "cn=Dave,dc=test", "attributes": {"cn": ["Dave"]}},
+        ],
+        operational=True,
+        root_dn="dc=test",
+        search_results=True,
+        search_results_truncated=True,
+    )
+    nested = QTreeWidgetItem(["cn=Nested,cn=Alice,dc=test"])
+    nested.setData(0, Qt.ItemDataRole.UserRole, "cn=Nested,cn=Alice,dc=test")
+    nested.setData(
+        0, Qt.ItemDataRole.UserRole + 1, {"cn": ["Nested"]}
+    )
+    window.tree.topLevelItem(0).child(0).addChild(nested)
+    confirmations = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: confirmations.append(_args[2]) or QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_args: (str(target), "CSV files (*.csv)"),
+    )
+
+    window._export_search_results("csv")
+
+    with target.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.reader(stream))
+    assert len(rows) == 3
+    assert rows[0][0] == "dn"
+    alice = dict(zip(rows[0], rows[1]))
+    assert json.loads(alice["member"]) == ["cn=Bob,dc=test", "cn=Carol,dc=test"]
+    assert json.loads(alice["objectGUID"]) == ["00112233-4455-6677-8899-aabbccddeeff"]
+    assert json.loads(alice["objectSid"]) == ["S-1-5-21-99"]
+    assert json.loads(alice["thumbnailPhoto"]) == ["<binary value hidden: 2 bytes>"]
+    assert json.loads(alice["whenCreated"]) == ["20261206173930Z"]
+    assert "only the currently loaded entries" in confirmations[0]
+    window.close()
+
+
+def test_export_search_results_json_uses_formatted_array_values(qtbot, tmp_path, monkeypatch):
+    import json
+    from uuid import UUID
+
+    profile = DirectoryProfile(name="Writable", host="ldap.test", base_dn="dc=test")
+    target = tmp_path / "search-results.json"
+    guid = UUID("00112233-4455-6677-8899-aabbccddeeff").bytes_le
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window._active_profile = profile
+    window._show_directory(
+        [
+            {
+                "dn": "cn=Alice,dc=test",
+                "attributes": {
+                    "cn": ["Alice"],
+                    "description": ["first", "second"],
+                    "objectGUID": [guid],
+                },
+            }
+        ],
+        root_dn="dc=test",
+        search_results=True,
+    )
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_args: (str(target), "JSON files (*.json)"),
+    )
+
+    window._export_search_results("json")
+
+    exported = json.loads(target.read_text(encoding="utf-8"))
+    assert exported == [
+        {
+            "dn": "cn=Alice,dc=test",
+            "attributes": {
+                "cn": ["Alice"],
+                "description": ["first", "second"],
+                "objectGUID": ["00112233-4455-6677-8899-aabbccddeeff"],
+            },
+        }
+    ]
+    window.close()
+
+
+def test_export_search_results_ldif_preserves_binary_bytes(
+    qtbot, tmp_path, monkeypatch
+):
+    from uuid import UUID
+
+    from datasifter.directory.ldif import read_ldif
+
+    profile = DirectoryProfile(name="Writable", host="ldap.test", base_dn="dc=test")
+    target = tmp_path / "search-results.ldif"
+    guid = UUID("00112233-4455-6677-8899-aabbccddeeff").bytes_le
+    sid = b"\x01\x01" + (5).to_bytes(6, "big") + (21).to_bytes(4, "little")
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window._active_profile = profile
+    window._show_directory(
+        [
+            {
+                "dn": "cn=Alice,dc=test",
+                "attributes": {
+                    "objectClass": ["top", "person"],
+                    "objectGUID": [guid],
+                    "objectSid": [sid],
+                },
+            }
+        ],
+        root_dn="dc=test",
+        search_results=True,
+    )
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_args: (str(target), "LDIF files (*.ldif)"),
+    )
+
+    window._export_search_results("ldif")
+
+    records = read_ldif(target)
+    assert len(records) == 1
+    assert records[0].attributes["objectGUID"] == [guid]
+    assert records[0].attributes["objectSid"] == [sid]
+    window.close()
+
+
 def test_connection_prepares_lens_with_real_profile_and_credentials(qtbot, tmp_path, monkeypatch):
     from datasifter.directory.service import LDAPService
 
@@ -385,6 +690,9 @@ def test_connection_prepares_lens_with_real_profile_and_credentials(qtbot, tmp_p
     profile = DirectoryProfile(name="Connected", host="ldap.test", base_dn="dc=test")
     window.configuration.profiles.append(profile)
     window._active_profile = profile
+    window._connecting = True
+    window._update_directory_status_bar()
+    assert window.directory_status_label.text() == "Directory: not connected"
     service = LDAPService(profile, "session-password", "key-passphrase", window.trust_store)
     monkeypatch.setattr(window, "_profile_password", lambda selected: service.password)
 
@@ -395,6 +703,7 @@ def test_connection_prepares_lens_with_real_profile_and_credentials(qtbot, tmp_p
 
     monkeypatch.setattr(window, "_service", make_service)
     window._connection_result({"profile_id": profile.profile_id, "entries": []})
+    assert window.directory_status_label.text() == "Directory: Connected"
     assert window.data_lens_tab._service is service
     assert window.data_lens_tab._lens is None
     assert window.data_lens_tab.create_btn.isEnabled()
@@ -402,6 +711,18 @@ def test_connection_prepares_lens_with_real_profile_and_credentials(qtbot, tmp_p
     assert window.filter_execute.isEnabled()
     assert window.ai_panel.isEnabled()
     assert window.schema_refresh_button.isEnabled()
+    window.close()
+
+
+def test_main_window_services_use_local_directory_write_audit(qtbot, tmp_path):
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    profile = DirectoryProfile(name="Connected", host="ldap.test")
+
+    service = window._service(profile, None)
+
+    assert service.audit_log is not None
+    assert service.audit_log.path == tmp_path / "logs" / "directory-write-audit.jsonl"
     window.close()
 
 
@@ -442,6 +763,7 @@ def test_disconnect_clears_session_and_ignores_late_connection_result(
     assert workers[0].cancelled.is_set()
     assert callbacks == []
     assert window._active_profile is None
+    assert window.directory_status_label.text() == "Directory: not connected"
     assert window.disconnect_button.isEnabled() is False
     assert window.data_lens_tab._service is None
     assert window.tree.topLevelItemCount() == 0
@@ -771,6 +1093,113 @@ def test_mutation_intent_displays_dry_run_without_applying(
     window.close()
 
 
+@pytest.mark.parametrize("operation", ("create", "update", "move", "delete"))
+def test_mutation_confirmation_shows_exact_operation_and_payload(
+    qtbot, tmp_path, monkeypatch, standard, operation
+):
+    from datalens_support import ADA
+
+    from datasifter.datalens import (
+        AttributeChange,
+        CreatePlan,
+        DeletePlan,
+        MovePlan,
+        PreparedMutation,
+        UpdatePlan,
+    )
+
+    adapter = standard.adapter()
+    if operation == "create":
+        plan = CreatePlan(
+            dn="cn=Review User,ou=People,dc=test",
+            attributes={
+                "objectClass": ("inetOrgPerson",),
+                "sn": ("Review",),
+                "uid": ("reviewuser",),
+                "description": ("AI-created entry",),
+            },
+        )
+        target_dn = plan.dn
+        expected_operation = "Add"
+        expected_payload = 'description: "AI-created entry"'
+    elif operation == "update":
+        plan = UpdatePlan(
+            dn=ADA,
+            changes=(
+                AttributeChange(
+                    attribute="mail", operation="replace", values=("new@example.com",)
+                ),
+            ),
+        )
+        target_dn = ADA
+        expected_operation = "Modify"
+        expected_payload = 'mail: Replace all values -> "new@example.com"'
+    elif operation == "move":
+        plan = MovePlan(dn=ADA, new_superior="ou=Staff,dc=test")
+        target_dn = ADA
+        expected_operation = "Modify DN"
+        expected_payload = "New parent DN: ou=Staff,dc=test"
+    else:
+        plan = DeletePlan(dn=ADA)
+        target_dn = ADA
+        expected_operation = "Delete"
+        expected_payload = "Recursive: no"
+
+    preview = adapter.execute(plan).preview
+    prepared = PreparedMutation(plan=plan, preview=preview)
+    assert prepared.ready
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    profile = adapter._service.profile
+    window._active_profile = profile
+    window.configuration.preferences.require_ai_confirmation = False
+    reviewed_text = []
+
+    def reject_review(dialog):
+        details = dialog.findChild(QPlainTextEdit)
+        assert details is not None
+        reviewed_text.append(details.toPlainText())
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(main_window_module.MutationReviewDialog, "exec", reject_review)
+    original_entry = standard.read(ADA)
+
+    window._display_intent_result(profile, prepared)
+
+    assert len(reviewed_text) == 1
+    assert f"LDAP operation: {expected_operation}" in reviewed_text[0]
+    assert f"Target DN: {target_dn}" in reviewed_text[0]
+    assert expected_payload in reviewed_text[0]
+    assert standard.read(ADA) == original_entry
+    if operation == "create":
+        assert standard.read(target_dn) is None
+    elif operation == "move":
+        assert standard.read("cn=Ada,ou=Staff,dc=test") is None
+    window.close()
+
+
+def test_mutation_preview_distinguishes_multivalued_operations(standard):
+    from datasifter.datalens import AttributeChange, UpdatePlan
+
+    plan = UpdatePlan(
+        dn="cn=Ada,ou=People,dc=test",
+        changes=(
+            AttributeChange(attribute="description", operation="add", values=("first",)),
+            AttributeChange(attribute="description", operation="delete", values=("first",)),
+            AttributeChange(
+                attribute="description", operation="replace", values=("replacement",)
+            ),
+        ),
+    )
+    preview = standard.adapter().execute(plan).preview
+
+    text = main_window_module._format_mutation_preview(preview)
+    assert 'description: Add value(s) -> "first"' in text
+    assert 'description: Remove specific value(s) -> "first"' in text
+    assert 'description: Replace all values -> "replacement"' in text
+
+
 def test_mutation_intent_applies_only_after_confirmation(qtbot, tmp_path, monkeypatch, standard):
     from datalens_support import ADA, BIND_PASSWORD
 
@@ -815,11 +1244,14 @@ def test_search_review_preserves_resolved_search_scope(qtbot, tmp_path, monkeypa
         size_limit=20,
     )
     reviewed = []
-    monkeypatch.setattr(
-        CommandReviewDialog,
-        "exec",
-        lambda _dialog: QDialog.DialogCode.Accepted,
-    )
+
+    def accept_review(dialog):
+        assert dialog.base_dn_edit.text() == profile.base_dn
+        assert dialog.reviewed_scope() is SearchScope.LEVEL
+        dialog.base_dn_edit.setText("ou=People,dc=test")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(CommandReviewDialog, "exec", accept_review)
     monkeypatch.setattr(
         window, "_run_prepared_search", lambda _profile, value: reviewed.append(value)
     )
@@ -827,9 +1259,39 @@ def test_search_review_preserves_resolved_search_scope(qtbot, tmp_path, monkeypa
     window._display_intent_result(profile, PreparedSearch(spec=spec))
 
     assert reviewed[0].base_dn == "ou=People,dc=test"
+    assert profile.base_dn == "dc=test"
     assert reviewed[0].scope is SearchScope.LEVEL
     assert reviewed[0].attributes == ("cn", "mail")
     assert reviewed[0].size_limit == 20
+    window.close()
+
+
+def test_search_base_review_stays_enabled_when_ai_confirmation_is_disabled(
+    qtbot, tmp_path, monkeypatch
+):
+    from datasifter.datalens import PreparedSearch, SearchSpec
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window.configuration.preferences.require_ai_confirmation = False
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    reviewed = []
+
+    def accept_review(dialog):
+        assert dialog.command.isReadOnly()
+        assert dialog.base_dn_edit.text() == profile.base_dn
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(CommandReviewDialog, "exec", accept_review)
+    monkeypatch.setattr(
+        window, "_run_prepared_search", lambda _profile, value: reviewed.append(value)
+    )
+    window._display_intent_result(
+        profile,
+        PreparedSearch(spec=SearchSpec(base_dn="ou=People,dc=test", filter="(cn=Ada)")),
+    )
+
+    assert reviewed[0].base_dn == profile.base_dn
     window.close()
 
 
@@ -839,7 +1301,7 @@ def test_prepared_search_executes_through_typed_adapter(
     from datalens_support import ADA, BIND_PASSWORD
     from PyQt6.QtCore import Qt
 
-    from datasifter.datalens import DirectoryBackend, SearchScope, SearchSpec
+    from datasifter.datalens import DirectoryBackend, PreparedSearch, SearchScope, SearchSpec
 
     directory = make_directory(DirectoryBackend.STANDARD_LDAP)
     adapter = directory.adapter()
@@ -862,13 +1324,21 @@ def test_prepared_search_executes_through_typed_adapter(
         size_limit=5,
     )
 
-    window._run_prepared_search(profile, spec)
+    def accept_review(dialog):
+        assert dialog.base_dn_edit.text() == profile.base_dn
+        assert dialog.reviewed_scope() is SearchScope.SUBTREE
+        dialog.base_dn_edit.setText("ou=People,dc=test")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(CommandReviewDialog, "exec", accept_review)
+    window._display_intent_result(profile, PreparedSearch(spec=spec))
     qtbot.waitUntil(lambda: not window._workers)
 
     root = window.tree.topLevelItem(0)
     assert root.text(0) == "ou=People,dc=test"
     assert root.childCount() == 1
     assert root.child(0).data(0, Qt.ItemDataRole.UserRole) == ADA
+    assert profile.base_dn == "dc=test"
     window.close()
 
 
@@ -991,18 +1461,27 @@ def test_session_commands_report_targets_and_disconnect(qtbot, tmp_path, monkeyp
 
 
 def test_people_count_uses_selected_location_without_a_model(qtbot, tmp_path, monkeypatch):
+    from datasifter.datalens import SearchScope
+
     window, profile, _second = _session_window(qtbot, tmp_path)
     window._active_profile = profile
     window._selected_dn = "ou=People,dc=first"
-    monkeypatch.setattr(
-        QInputDialog, "getItem", lambda _parent, _title, _label, items, *_args: (items[-1], True)
-    )
+
+    def accept_count(dialog):
+        assert dialog.scope_control.selected_scope() is SearchScope.SUBTREE
+        dialog.location_selector.setCurrentIndex(1)
+        dialog.scope_control.scope_selector.setCurrentIndex(
+            dialog.scope_control.scope_selector.findData(SearchScope.LEVEL.value)
+        )
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(DirectoryCountDialog, "exec", accept_count)
     monkeypatch.setattr(window, "_profile_password", lambda _profile: None)
     calls = []
 
     class Service:
-        def count_entries(self, base, expression, _cancelled, _progress):
-            calls.append((base, expression))
+        def count_entries(self, base, expression, _cancelled, _progress, *, scope):
+            calls.append((base, expression, scope))
             return 7
 
     class Adapter:
@@ -1014,11 +1493,47 @@ def test_people_count_uses_selected_location_without_a_model(qtbot, tmp_path, mo
     monkeypatch.setattr(main_window_module, "create_adapter", lambda *_args: Adapter())
     _run_lens_request(window, "How many people in the directory?")
     qtbot.waitUntil(lambda: not window._workers)
-    assert calls == [("ou=People,dc=first", "(objectClass=person)")]
-    assert "7 people visible" in window.ai_output.toPlainText()
+    assert calls == [("ou=People,dc=first", "(objectClass=person)", "level")]
+    assert "Counted 7 visible people" in window.ai_output.toPlainText()
     assert "Permissions may hide entries" in window.ai_output.toPlainText()
     assert "no AI model" in window.ai_explanation.toPlainText()
     assert "ou=People" not in window.ai_prompt_log.toPlainText()
+    window.close()
+
+
+def test_object_count_uses_profile_base_and_selected_scope_without_a_model(
+    qtbot, tmp_path, monkeypatch
+):
+    from datasifter.datalens import SearchScope
+
+    window, profile, _second = _session_window(qtbot, tmp_path)
+    window._active_profile = profile
+    window._selected_dn = "dc=outside"
+
+    def accept_count(dialog):
+        assert dialog.windowTitle() == "Count directory objects"
+        assert dialog.location_selector.count() == 1
+        assert dialog.location_selector.currentData() == profile.base_dn
+        dialog.scope_control.scope_selector.setCurrentIndex(
+            dialog.scope_control.scope_selector.findData(SearchScope.LEVEL.value)
+        )
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(DirectoryCountDialog, "exec", accept_count)
+    monkeypatch.setattr(window, "_profile_password", lambda _profile: None)
+    calls = []
+
+    class Service:
+        def count_entries(self, base, expression, _cancelled, _progress, *, scope):
+            calls.append((base, expression, scope))
+            return 7
+
+    monkeypatch.setattr(window, "_service", lambda *_args: Service())
+    _run_lens_request(window, "Count directory objects")
+    qtbot.waitUntil(lambda: not window._workers)
+    assert calls == [(profile.base_dn, "(objectClass=*)", "level")]
+    assert "Counted 7 visible directory objects" in window.ai_output.toPlainText()
+    assert "no AI model" in window.ai_explanation.toPlainText()
     window.close()
 
 
@@ -1203,17 +1718,26 @@ def test_settings_save_hide_reenable_and_persist_lens(qtbot, tmp_path):
     dialog = SettingsDialog(window.configuration.preferences, window)
     qtbot.addWidget(dialog)
     assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
-        "Data Lens", "Safety", "Appearance"
+        "Data Lens", "Safety", "Appearance", "Profiles"
     ]
+    assert [
+        dialog.profile_save_connection.itemText(i)
+        for i in range(dialog.profile_save_connection.count())
+    ] == ["Ask", "Always Connect", "Never Connect"]
+    assert dialog.profile_save_connection.currentData() == "ask"
     dialog.ai_enabled.setChecked(False)
     dialog.delete_confirmation.setChecked(False)
     dialog.rename_confirmation.setChecked(False)
     dialog.highlight_search.setChecked(False)
     dialog.ai_confirmation.setChecked(False)
+    dialog.profile_save_connection.setCurrentIndex(
+        dialog.profile_save_connection.findData("always")
+    )
     window._save_settings(dialog)
     assert window.ai_panel.isHidden()
     assert window._loaded_model is None
     assert not store.load().preferences.ai_enabled
+    assert store.load().preferences.profile_save_connection == "always"
     assert not window.directory_confirmation_actions["delete"].isChecked()
     assert not window.directory_confirmation_actions["rename"].isChecked()
     assert not window.highlight_search_action.isChecked()
@@ -1224,6 +1748,7 @@ def test_settings_save_hide_reenable_and_persist_lens(qtbot, tmp_path):
     assert reopened.ai_panel.isHidden()
     enable = SettingsDialog(reopened.configuration.preferences, reopened)
     qtbot.addWidget(enable)
+    assert enable.profile_save_connection.currentData() == "always"
     enable.ai_enabled.setChecked(True)
     reopened._save_settings(enable)
     assert not reopened.ai_panel.isHidden()
@@ -1231,6 +1756,44 @@ def test_settings_save_hide_reenable_and_persist_lens(qtbot, tmp_path):
     assert not reopened.ai_generate.isEnabled()
     window.close()
     reopened.close()
+
+
+def test_reset_confirmation_prompts_restores_preferences_and_session_overrides(
+    qtbot, tmp_path
+):
+    from datasifter.ui.settings_dialog import SettingsDialog
+
+    store = ConfigurationStore(tmp_path / "profiles.json")
+    configuration = store.load()
+    configuration.preferences.require_ai_confirmation = False
+    configuration.preferences.require_delete_confirmation = False
+    configuration.preferences.require_rename_confirmation = False
+    store.save(configuration)
+
+    window = MainWindow(store=store)
+    qtbot.addWidget(window)
+    window._session_require_confirmation = False
+    window._session_require_delete_confirmation = False
+    dialog = SettingsDialog(window.configuration.preferences, window)
+    qtbot.addWidget(dialog)
+
+    assert dialog.reset_confirmation_prompts_button.text() == "Reset Confirmation Prompts"
+    dialog.reset_confirmation_prompts_button.click()
+    assert dialog.ai_confirmation.isChecked()
+    assert dialog.delete_confirmation.isChecked()
+    assert dialog.rename_confirmation.isChecked()
+    window._save_settings(dialog)
+
+    preferences = store.load().preferences
+    assert preferences.require_ai_confirmation
+    assert preferences.require_delete_confirmation
+    assert preferences.require_rename_confirmation
+    assert window._session_require_confirmation is None
+    assert window._session_require_delete_confirmation is None
+    assert window._requires_ai_confirmation()
+    assert window.directory_confirmation_actions["delete"].isChecked()
+    assert window.directory_confirmation_actions["rename"].isChecked()
+    window.close()
 
 
 def test_settings_cancel_and_failed_save_preserve_preferences(qtbot, tmp_path, monkeypatch):
@@ -1281,6 +1844,59 @@ def test_operational_attributes_are_italic_without_losing_search_highlight(qtbot
     window.close()
 
 
+def test_system_and_binary_attributes_render_safely_and_are_read_only(qtbot, tmp_path):
+    from uuid import UUID
+
+    from PyQt6.QtCore import Qt
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    guid = UUID("00112233-4455-6677-8899-aabbccddeeff")
+    sid = (
+        b"\x01\x04"
+        + (5).to_bytes(6, "big")
+        + b"".join(part.to_bytes(4, "little") for part in (21, 1000, 1234, 5678))
+    )
+    window._display_attributes(
+        {
+            "objectGUID": [guid.bytes_le],
+            "objectSid": [sid],
+            "distinguishedName": ["cn=Jane,dc=test"],
+            "objectGUID;binary": [b"invalid"],
+            "objectSid;binary": [b"\x01"],
+            "thumbnailPhoto": [b"photo-bytes"],
+            "userCertificate": ["certificate data"],
+            "lastLogonTimestamp": ["20261206000000Z"],
+            "memberOf": ["cn=Users,dc=test"],
+        }
+    )
+    rows = {
+        window.attributes.item(row, 0).text(): (
+            window.attributes.item(row, 0),
+            window.attributes.item(row, 1),
+        )
+        for row in range(window.attributes.rowCount())
+    }
+
+    assert rows["objectGUID"][1].text() == str(guid)
+    assert rows["objectSid"][1].text() == "S-1-5-21-1000-1234-5678"
+    assert rows["distinguishedName"][1].text() == "cn=Jane,dc=test"
+    for name in ("objectGUID", "objectSid", "distinguishedName"):
+        assert not rows[name][1].flags() & Qt.ItemFlag.ItemIsEditable
+        assert "read-only" in rows[name][0].toolTip()
+    assert rows["objectGUID;binary"][1].text() == "<binary value hidden: 7 bytes>"
+    assert rows["objectSid;binary"][1].text() == "<binary value hidden: 1 byte>"
+    assert rows["thumbnailPhoto"][1].text() == "<binary value hidden: 11 bytes>"
+    assert rows["userCertificate"][1].text() == "<binary value hidden>"
+    for name in ("objectGUID;binary", "objectSid;binary", "thumbnailPhoto", "userCertificate"):
+        assert not rows[name][1].flags() & Qt.ItemFlag.ItemIsEditable
+    assert rows["lastLogonTimestamp"][0].toolTip() == (
+        "Operational attribute (read-only)"
+    )
+    assert rows["memberOf"][1].text() == "cn=Users,dc=test"
+    window.close()
+
+
 def test_filter_input_uses_syntax_highlighting(qtbot, tmp_path):
     window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
     qtbot.addWidget(window)
@@ -1312,6 +1928,9 @@ def test_clear_filter_resets_and_searches_all_entries(qtbot, tmp_path, monkeypat
     monkeypatch.setattr(window, "_profile_password", lambda _profile: None)
     monkeypatch.setattr(window, "_service", lambda *_args: FakeService())
     monkeypatch.setattr(
+        CommandReviewDialog, "exec", lambda _dialog: QDialog.DialogCode.Accepted
+    )
+    monkeypatch.setattr(
         window, "_run_worker",
         lambda operation, success: success(operation(Event(), lambda *_args: None)),
     )
@@ -1331,6 +1950,9 @@ def test_clear_filter_cancel_preserves_filter_and_view(qtbot, tmp_path, monkeypa
     window._refresh_connection_controls()
     window._show_directory([{"dn": "cn=Alice,dc=test", "attributes": {}}])
     window.filter_edit.setPlainText("(cn=Alice)")
+    monkeypatch.setattr(
+        CommandReviewDialog, "exec", lambda _dialog: QDialog.DialogCode.Accepted
+    )
     monkeypatch.setattr(window, "_confirm_leave_entry", lambda: False)
     monkeypatch.setattr(window, "_run_worker", lambda *_args: pytest.fail("Must not search"))
 
@@ -1377,6 +1999,48 @@ def test_list_profiles_button_is_disabled_until_profiles_exist(qtbot, tmp_path, 
     window._refresh_profiles()
     assert not window.list_profiles_button.isEnabled()
     assert not window.delete_profile_button.isEnabled()
+    window.close()
+
+
+def test_saved_profile_views_mark_only_the_currently_connected_profile(
+    qtbot, tmp_path, monkeypatch
+):
+    active = DirectoryProfile(name="Active LDAP", host="active.example")
+    last_connected = DirectoryProfile(name="Last LDAP", host="last.example")
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window.configuration.profiles.extend([active, last_connected])
+    window.configuration.last_connected_profile_id = last_connected.profile_id
+    window._refresh_profiles()
+
+    assert window.profiles.itemText(0) == "Active LDAP"
+    assert window.profiles.itemText(1) == "Last LDAP"
+    assert window.profiles.currentData() == last_connected.profile_id
+
+    window._active_profile = active
+    window._update_directory_status_bar()
+    assert window.profiles.itemText(0) == "Active LDAP [connected]"
+    assert window.profiles.itemText(1) == "Last LDAP"
+    assert window.profiles.currentData() == last_connected.profile_id
+
+    messages = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, title, text: messages.append((title, text)),
+    )
+    window._list_profiles()
+    assert messages[0][0] == "Saved profiles"
+    profile_lines = messages[0][1].splitlines()
+    assert profile_lines[0].startswith("Active LDAP — active.example:389")
+    assert profile_lines[0].endswith("[connected]")
+    assert profile_lines[1].startswith("Last LDAP — last.example:389")
+    assert not profile_lines[1].endswith("[connected]")
+
+    window._active_profile = None
+    window._update_directory_status_bar()
+    assert window.profiles.itemText(0) == "Active LDAP"
+    assert window.profiles.itemText(1) == "Last LDAP"
     window.close()
 
 
@@ -1643,18 +2307,40 @@ def test_empty_search_shows_dialog_and_keeps_tree(qtbot, tmp_path, monkeypatch):
 
     from PyQt6.QtWidgets import QTreeWidgetItem
 
+    from datasifter.datalens import SearchScope
+
     window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
     qtbot.addWidget(window)
     profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
     window._active_profile = profile
     window.tree.addTopLevelItem(QTreeWidgetItem(["dc=test"]))
     messages = []
+    searched_bases = []
 
     class FakeService:
-        def search(self, *_args, **_kwargs):
+        def search(self, base_dn, *_args, **_kwargs):
+            searched_bases.append(base_dn)
             return []
 
-    monkeypatch.setattr(window, "_service", lambda *_args: FakeService())
+    def accept_review(dialog):
+        assert dialog.base_dn_edit.text() == profile.base_dn
+        assert dialog.reviewed_scope() is SearchScope.SUBTREE
+        dialog.base_dn_edit.setText("ou=People,dc=test")
+        dialog.scope_control.scope_selector.setCurrentIndex(
+            dialog.scope_control.scope_selector.findData(SearchScope.LEVEL.value)
+        )
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(CommandReviewDialog, "exec", accept_review)
+    searched_scopes = []
+
+    class ScopedFakeService(FakeService):
+        def search(self, base_dn, *_args, **kwargs):
+            searched_bases.append(base_dn)
+            searched_scopes.append(kwargs["scope"])
+            return []
+
+    monkeypatch.setattr(window, "_service", lambda *_args: ScopedFakeService())
     monkeypatch.setattr(window, "_profile_password", lambda *_args: None)
     monkeypatch.setattr(
         window, "_run_worker",
@@ -1665,9 +2351,145 @@ def test_empty_search_shows_dialog_and_keeps_tree(qtbot, tmp_path, monkeypatch):
     )
     window._run_directory_search(profile, "(telephoneNumber=*732*)")
     assert messages and messages[0][0] == "No entries found"
+    assert searched_bases == ["ou=People,dc=test"]
+    assert searched_scopes == ["level"]
     assert "(telephoneNumber=*732*)" in messages[0][1]
     assert window.tree.topLevelItemCount() == 1
     assert window.tree.topLevelItem(0).text(0) == "dc=test"
+    assert profile.base_dn == "dc=test"
+    window.close()
+
+
+def test_wildcard_search_displays_multiple_user_entries(qtbot, tmp_path, monkeypatch):
+    from threading import Event
+    from uuid import UUID
+
+    from datasifter.datalens import SearchScope
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    window._active_profile = profile
+    window.operational_toggle.setChecked(True)
+    guid = UUID("00112233-4455-6677-8899-aabbccddeeff")
+    entries = [
+        {
+            "dn": "cn=Jane,ou=People,dc=test",
+            "attributes": {
+                "cn": ["Jane"],
+                "objectGUID": [guid.bytes_le],
+                "distinguishedName": ["cn=Jane,ou=People,dc=test"],
+                "lastLogonTimestamp": ["20261206000000Z"],
+                "memberOf": ["cn=Users,dc=test"],
+            },
+        },
+        {
+            "dn": "cn=John,ou=People,dc=test",
+            "attributes": {"cn": ["John"]},
+        },
+    ]
+    calls = []
+
+    class FakeService:
+        def search(self, base_dn, expression, **kwargs):
+            calls.append(
+                (base_dn, expression, kwargs["attributes"], kwargs["scope"])
+            )
+            return entries
+
+    monkeypatch.setattr(
+        CommandReviewDialog,
+        "exec",
+        lambda _dialog: QDialog.DialogCode.Accepted,
+    )
+    monkeypatch.setattr(window, "_profile_password", lambda _profile: None)
+    monkeypatch.setattr(window, "_service", lambda *_args: FakeService())
+    monkeypatch.setattr(
+        window,
+        "_run_worker",
+        lambda operation, success, *_args: success(
+            operation(Event(), lambda *_progress: None)
+        ),
+    )
+
+    assert window._run_directory_search(profile, "(cn=j*)")
+    assert calls == [("dc=test", "(cn=j*)", ["*", "+"], SearchScope.SUBTREE.value)]
+    root = window.tree.topLevelItem(0)
+    assert root.childCount() == 2
+    assert [root.child(i).text(0) for i in range(root.childCount())] == [
+        "cn=Jane,ou=People,dc=test",
+        "cn=John,ou=People,dc=test",
+    ]
+
+    window._select_entry(root.child(0), 0)
+    displayed = {
+        window.attributes.item(row, 0).text(): window.attributes.item(row, 1).text()
+        for row in range(window.attributes.rowCount())
+    }
+    assert displayed["objectGUID"] == str(guid)
+    assert displayed["distinguishedName"] == "cn=Jane,ou=People,dc=test"
+    assert displayed["lastLogonTimestamp"] == "20261206000000Z"
+    assert displayed["memberOf"] == "cn=Users,dc=test"
+    window.close()
+
+
+@pytest.mark.parametrize("read_operation", ["load_children", "load_entry"])
+def test_directory_reads_reject_dns_outside_profile_base(
+    qtbot, tmp_path, monkeypatch, read_operation
+):
+    from PyQt6.QtWidgets import QTreeWidgetItem
+
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window._active_profile = profile
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda _parent, title, text: warnings.append((title, text))
+    )
+    monkeypatch.setattr(
+        window,
+        "_profile_password",
+        lambda _profile: pytest.fail("out-of-scope reads must stop before connecting"),
+    )
+
+    if read_operation == "load_children":
+        window._load_children(QTreeWidgetItem(["dc=outside"]), "dc=outside", None)
+    else:
+        window._load_entry("cn=outside,dc=outside")
+
+    assert warnings
+    assert warnings[0][0] == "Invalid directory location"
+    assert "configured profile Base DN" in warnings[0][1]
+    assert not window._workers
+    window.close()
+
+
+def test_people_count_rejects_location_outside_profile_base(qtbot, tmp_path, monkeypatch):
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window._selected_dn = "dc=outside"
+    monkeypatch.setattr(
+        DirectoryCountDialog,
+        "exec",
+        lambda dialog: (
+            dialog.location_selector.setCurrentIndex(1),
+            QDialog.DialogCode.Accepted,
+        )[1],
+    )
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda _parent, title, text: warnings.append((title, text)),
+    )
+
+    window._count_people(profile)
+
+    assert warnings
+    assert warnings[0][0] == "Invalid search base"
+    assert "configured profile Base DN" in warnings[0][1]
     window.close()
 
 
@@ -2128,7 +2950,9 @@ def test_schema_class_filter_includes_inherited_attributes(qtbot, tmp_path, monk
     window.close()
 
 
-def test_delete_confirmation_override_keeps_recursive_choice_explicit(qtbot, tmp_path, monkeypatch):
+def test_delete_confirmation_bypass_is_session_only_and_keeps_recursive_choice_explicit(
+    qtbot, tmp_path, monkeypatch
+):
     from threading import Event
 
     from PyQt6.QtWidgets import QCheckBox
@@ -2149,10 +2973,14 @@ def test_delete_confirmation_override_keeps_recursive_choice_explicit(qtbot, tmp
         def delete_entry(self, dn, recursive, cancelled):
             captured.append((dn, recursive))
 
+    confirmation_calls = []
+
     def confirm(dialog):
         assert dialog.windowTitle() == "Delete directory entry"
+        confirmation_calls.append(True)
         checkboxes = dialog.findChildren(QCheckBox)
         assert len(checkboxes) == 2
+        assert any(checkbox.text() == "Do not ask again" for checkbox in checkboxes)
         for checkbox in checkboxes:
             checkbox.setChecked(True)
         return QDialog.DialogCode.Accepted
@@ -2165,10 +2993,26 @@ def test_delete_confirmation_override_keeps_recursive_choice_explicit(qtbot, tmp
     )
     window._delete_entry()
     assert captured == [("cn=test,dc=test", True)]
-    assert not window.store.load().preferences.require_delete_confirmation
+    assert window.store.load().preferences.require_delete_confirmation
+    assert window._session_require_delete_confirmation is False
     assert window.store.load().preferences.require_rename_confirmation
     window._delete_entry()
     assert captured[-1] == ("cn=test,dc=test", False)
+    assert len(confirmation_calls) == 1
+
+    reopened = MainWindow(store=window.store, vault=FakeVault())
+    qtbot.addWidget(reopened)
+    reopened._active_profile = DirectoryProfile(name="test", host="ldap.test")
+    reopened._selected_dn = "cn=test,dc=test"
+    monkeypatch.setattr(reopened, "_service", lambda *_args: FakeService())
+    monkeypatch.setattr(
+        reopened, "_run_worker",
+        lambda operation, *_args: operation(Event(), lambda *_args: None),
+    )
+    reopened._delete_entry()
+    assert len(confirmation_calls) == 2
+    assert reopened._session_require_delete_confirmation is False
+    reopened.close()
     window.close()
 
 
@@ -2255,6 +3099,110 @@ def test_add_entry_worker_captures_values_before_dialog_disposal(qtbot, tmp_path
         entry_dn,
         {"objectClass": ["top", "organizationalUnit"], "ou": ["temporary"]},
     )
+    window.close()
+
+
+def test_add_ad_group_uses_explicit_category_and_scope(qtbot, tmp_path, monkeypatch):
+    from threading import Event
+
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    schema = {
+        "_backend": "active_directory",
+        "object_classes": {
+            "top": {"kind": "abstract", "required": []},
+            "group": {"kind": "structural", "required": ["cn"]},
+        },
+        "attributes": ["cn", "groupType", "objectClass", "sAMAccountName"],
+    }
+    operations = []
+
+    class FakeService:
+        def __init__(self):
+            self.added = None
+
+        def add_entry(self, dn, values, _cancelled):
+            self.added = (dn, values)
+
+    service = FakeService()
+
+    def accept_group(dialog):
+        line_edits = dialog.findChildren(QLineEdit)
+        line_edits[0].setText("cn=Engineers,ou=Staff,dc=test")
+        line_edits[1].setText("top, group")
+        combos = dialog.findChildren(QComboBox)
+        combos[0].setCurrentIndex(1)
+        combos[1].setCurrentIndex(2)
+        dialog.findChildren(QPlainTextEdit)[-1].setPlainText(
+            "cn=Engineers\nsAMAccountName=engineers"
+        )
+        return QDialog.DialogCode.Accepted
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    monkeypatch.setattr(QDialog, "exec", accept_group)
+    monkeypatch.setattr(
+        window,
+        "_run_worker",
+        lambda operation, *_args, **_kwargs: operations.append(operation),
+    )
+    monkeypatch.setattr(window, "_service", lambda *_args: service)
+
+    window._show_add_entry_dialog(profile, None, schema)
+
+    assert len(operations) == 1
+    operations[0](Event(), lambda *_args: None)
+    assert service.added == (
+        "cn=Engineers,ou=Staff,dc=test",
+        {
+            "cn": ["Engineers"],
+            "sAMAccountName": ["engineers"],
+            "objectClass": ["top", "group"],
+            "groupType": ["-2147483644"],
+        },
+    )
+    window.close()
+
+
+def test_add_ad_group_rejects_missing_explicit_category_or_scope(
+    qtbot, tmp_path, monkeypatch
+):
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    schema = {
+        "_backend": "active_directory",
+        "object_classes": {
+            "top": {"kind": "abstract", "required": []},
+            "group": {"kind": "structural", "required": ["cn"]},
+        },
+        "attributes": ["cn", "groupType", "objectClass"],
+    }
+    warnings = []
+    operations = []
+
+    def accept_without_group_type(dialog):
+        line_edits = dialog.findChildren(QLineEdit)
+        line_edits[0].setText("cn=Engineers,ou=Staff,dc=test")
+        line_edits[1].setText("top, group")
+        dialog.findChildren(QPlainTextEdit)[-1].setPlainText("cn=Engineers")
+        return QDialog.DialogCode.Accepted
+
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    monkeypatch.setattr(QDialog, "exec", accept_without_group_type)
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda _parent, title, message: warnings.append((title, message)),
+    )
+    monkeypatch.setattr(
+        window,
+        "_run_worker",
+        lambda operation, *_args, **_kwargs: operations.append(operation),
+    )
+
+    window._show_add_entry_dialog(profile, None, schema)
+
+    assert not operations
+    assert warnings and warnings[0][0] == "Group type required"
     window.close()
 
 
@@ -2391,6 +3339,17 @@ def test_command_review_disables_execution_for_invalid_filter(qtbot):
     assert dialog.result() == 0
 
 
+def test_command_review_reports_raw_nul_before_execution(qtbot):
+    dialog = CommandReviewDialog("(objectClass=person)")
+    qtbot.addWidget(dialog)
+
+    dialog._validate("(cn=raw\x00nul)")
+
+    assert not dialog.execute_button.isEnabled()
+    assert "NUL bytes" in dialog.validation.text()
+    dialog.close()
+
+
 def test_command_review_returns_manually_edited_filter(qtbot):
     dialog = CommandReviewDialog("(objectClass=person)")
     qtbot.addWidget(dialog)
@@ -2398,6 +3357,60 @@ def test_command_review_returns_manually_edited_filter(qtbot):
 
     assert dialog.execute_button.isEnabled()
     assert dialog.reviewed_command() == "(uid=jdoe)"
+
+
+def test_command_review_offers_scopes_and_inline_explanations(qtbot, monkeypatch):
+    from datasifter.datalens import SearchScope
+
+    dialog = CommandReviewDialog("(objectClass=person)", scope=SearchScope.LEVEL)
+    qtbot.addWidget(dialog)
+    selector = dialog.scope_control.scope_selector
+    labels = [selector.itemText(index) for index in range(selector.count())]
+
+    assert labels == [
+        "base - target object only",
+        "one - immediate children",
+        "sub - full subtree",
+    ]
+    assert dialog.reviewed_scope() is SearchScope.LEVEL
+    selector.setCurrentIndex(selector.findData(SearchScope.BASE.value))
+    assert dialog.reviewed_scope() is SearchScope.BASE
+    selector.setCurrentIndex(selector.findData(SearchScope.SUBTREE.value))
+    assert dialog.reviewed_scope() is SearchScope.SUBTREE
+
+    explanations = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, title, text: explanations.append((title, text)),
+    )
+    dialog.scope_control.explain_button.click()
+
+    assert explanations[0][0] == "LDAP Search Scopes"
+    assert "base - Search only the starting object" in explanations[0][1]
+    assert "one - Search only immediate children" in explanations[0][1]
+    assert "sub - Search the starting object and all descendants" in explanations[0][1]
+    dialog.close()
+
+
+def test_command_review_validates_base_dn_within_profile_scope(qtbot):
+    dialog = CommandReviewDialog(
+        "(objectClass=person)",
+        profile_base_dn="dc=test",
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.execute_button.isEnabled()
+    assert dialog.reviewed_base_dn() == "dc=test"
+    dialog.base_dn_edit.setText("ou=People,dc=test")
+    assert dialog.execute_button.isEnabled()
+    assert dialog.reviewed_base_dn() == "ou=People,dc=test"
+    dialog.base_dn_edit.setText("dc=outside")
+    assert not dialog.execute_button.isEnabled()
+    assert "configured profile Base DN" in dialog.validation.text()
+    dialog.base_dn_edit.setText("not a DN")
+    assert not dialog.execute_button.isEnabled()
+    dialog.close()
 
 
 def test_ai_confirmation_supports_global_and_session_overrides(qtbot, tmp_path):
@@ -2464,6 +3477,24 @@ def test_profile_test_buttons_follow_their_input_fields(qtbot):
     assert dialog.plain_warning.isHidden()
 
 
+def test_profile_read_only_mode_toggle_is_loaded_and_saved(qtbot):
+    profile = DirectoryProfile(
+        name="Production",
+        host="ldap.test",
+        base_dn="dc=test",
+        read_only=True,
+    )
+    dialog = ProfileDialog(profile=profile)
+    qtbot.addWidget(dialog)
+
+    assert dialog.read_only.text() == "Read-Only Mode (block all directory changes)"
+    assert dialog.read_only.isChecked()
+    assert dialog._profile_from_fields().read_only is True
+
+    dialog.read_only.setChecked(False)
+    assert dialog._profile_from_fields().read_only is False
+
+
 def test_add_profile_wizard_guides_save_and_preserves_fields(qtbot, tmp_path, monkeypatch):
     profile_store = ConfigurationStore(tmp_path / "profiles.json")
 
@@ -2473,6 +3504,18 @@ def test_add_profile_wizard_guides_save_and_preserves_fields(qtbot, tmp_path, mo
 
     window = MainWindow(store=profile_store, vault=FakeVault())
     qtbot.addWidget(window)
+    prompts = []
+
+    def decline_prompt(prompt):
+        prompts.append(
+            (prompt.text(), prompt.informativeText(), prompt.checkBox().text())
+        )
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "exec", decline_prompt)
+    monkeypatch.setattr(
+        window, "_connect_profile", lambda _profile: pytest.fail("Declined connection")
+    )
 
     def complete_wizard(dialog):
         qtbot.addWidget(dialog)
@@ -2505,6 +3548,110 @@ def test_add_profile_wizard_guides_save_and_preserves_fields(qtbot, tmp_path, mo
         "ldap.test", 636, "ldaps", "dc=test"
     )
     assert window._session_passwords[saved[0].profile_id] == "secret"
+    assert len(prompts) == 1
+    assert prompts[0][0] == "Connect to this profile now?"
+    assert "staging" in prompts[0][1]
+    assert prompts[0][2] == "Remember my choice / Always do this"
+    window.close()
+
+
+@pytest.mark.parametrize(
+    ("behavior", "answer", "expected_connects", "expected_prompts"),
+    [
+        ("ask", QMessageBox.StandardButton.Yes, 1, 1),
+        ("ask", QMessageBox.StandardButton.No, 0, 1),
+        ("always", QMessageBox.StandardButton.No, 1, 0),
+        ("never", QMessageBox.StandardButton.Yes, 0, 0),
+    ],
+)
+def test_profile_save_connection_policy(
+    qtbot, tmp_path, monkeypatch, behavior, answer, expected_connects, expected_prompts
+):
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    window.configuration.preferences.profile_save_connection = behavior
+    profile = DirectoryProfile(name="staging", host="ldap.test")
+    prompts = []
+    connects = []
+
+    def respond(prompt):
+        prompts.append((prompt.text(), prompt.checkBox().text()))
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "exec", respond)
+    monkeypatch.setattr(window, "_connect_profile", connects.append)
+
+    window._after_profile_saved(profile)
+
+    assert connects == ([profile] if expected_connects else [])
+    assert len(prompts) == expected_prompts
+    if prompts:
+        assert prompts[0] == (
+            "Connect to this profile now?",
+            "Remember my choice / Always do this",
+        )
+    window.close()
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_behavior", "expected_connects"),
+    [
+        (QMessageBox.StandardButton.Yes, "always", True),
+        (QMessageBox.StandardButton.No, "never", False),
+    ],
+)
+def test_profile_save_prompt_remembers_choice(
+    qtbot, tmp_path, monkeypatch, answer, expected_behavior, expected_connects
+):
+    store = ConfigurationStore(tmp_path / "profiles.json")
+    window = MainWindow(store=store)
+    qtbot.addWidget(window)
+    profile = DirectoryProfile(name="staging", host="ldap.test")
+    connects = []
+
+    def remember_answer(prompt):
+        prompt.checkBox().setChecked(True)
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "exec", remember_answer)
+    monkeypatch.setattr(window, "_connect_profile", connects.append)
+
+    window._after_profile_saved(profile)
+
+    assert connects == ([profile] if expected_connects else [])
+    assert window.configuration.preferences.profile_save_connection == expected_behavior
+    assert (
+        store.load().preferences.profile_save_connection == expected_behavior
+    )
+    window.close()
+
+
+def test_profile_save_remember_failure_is_reported_without_changing_choice(
+    qtbot, tmp_path, monkeypatch
+):
+    window = MainWindow(store=ConfigurationStore(tmp_path / "profiles.json"))
+    qtbot.addWidget(window)
+    profile = DirectoryProfile(name="staging", host="ldap.test")
+    connects = []
+    errors = []
+
+    def remember_yes(prompt):
+        prompt.checkBox().setChecked(True)
+        return QMessageBox.StandardButton.Yes
+
+    def fail_save(_configuration):
+        raise ConfigurationError("settings file is not writable")
+
+    monkeypatch.setattr(QMessageBox, "exec", remember_yes)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(args))
+    monkeypatch.setattr(window.store, "save", fail_save)
+    monkeypatch.setattr(window, "_connect_profile", connects.append)
+
+    window._after_profile_saved(profile)
+
+    assert window.configuration.preferences.profile_save_connection == "ask"
+    assert "settings file is not writable" in errors[0][2]
+    assert connects == [profile]
     window.close()
 
 
@@ -2525,17 +3672,88 @@ def test_wizard_authentication_discovers_base_dns_without_saving(qtbot, monkeypa
     dialog.bind_dn.setText("cn=reader")
     dialog.password.setText("secret")
     dialog.next_button.click()
-    dialog.test_authentication_button.click()
+    dialog.test_connection_button.click()
     assert not dialog.back_button.isEnabled()
     assert not dialog.next_button.isEnabled()
     qtbot.waitUntil(lambda: dialog._test_worker is None)
     assert dialog.next_button.isEnabled()
+    assert dialog.isVisible()
     dialog.next_button.click()
     assert dialog.base_dn.count() == 2
     assert dialog.base_dn.currentText() == "dc=one"
     dialog.base_dn.setCurrentIndex(1)
     dialog.reject()
     assert dialog.profile is None
+
+
+def test_wizard_test_connection_button_and_tls_options(qtbot):
+    dialog = ProfileWizard()
+    qtbot.addWidget(dialog)
+    form = dialog.layout()
+    test_row = form.getWidgetPosition(dialog.test_connection_button)[0]
+    buttons_row = form.getWidgetPosition(dialog.buttons)[0]
+
+    assert dialog.test_connection_button.text() == "Test Connection"
+    assert test_row + 1 == buttons_row
+    assert dialog.tls_validation.currentData() == "verify"
+    assert not dialog.ca_certificate.isEnabled()
+    assert not dialog.chase_referrals.isChecked()
+
+    dialog.tls_validation.setCurrentIndex(
+        dialog.tls_validation.findData("allow_self_signed")
+    )
+    assert not dialog.tls_warning.isHidden()
+    dialog.tls_validation.setCurrentIndex(dialog.tls_validation.findData("custom_ca"))
+    assert dialog.ca_certificate.isEnabled()
+    assert dialog.tls_warning.isHidden()
+    dialog.name.setText("Private directory")
+    dialog.host.setText("ldap.test")
+    dialog.authentication_mode.setCurrentIndex(
+        dialog.authentication_mode.findData("anonymous")
+    )
+    dialog.ca_certificate.setText("private-ca.pem")
+    dialog.chase_referrals.setChecked(True)
+    dialog.base_dn.setEditText("dc=test")
+
+    profile = dialog._profile_from_fields()
+    assert profile.tls_validation == "custom_ca"
+    assert profile.ca_certificate == "private-ca.pem"
+    assert profile.chase_referrals is True
+    dialog.reject()
+
+
+def test_wizard_test_connection_shows_raw_bind_failure_without_closing(
+    qtbot, monkeypatch
+):
+    from datasifter.directory.service import LDAPOperationError
+
+    warnings = []
+
+    def fail_bind(*_args, **_kwargs):
+        raise LDAPOperationError("invalidCredentials (49): bind rejected")
+
+    monkeypatch.setattr(
+        "datasifter.ui.main_window.LDAPService.test_authentication",
+        fail_bind,
+    )
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args: warnings.append(args)
+    )
+    dialog = ProfileWizard()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.name.setText("test")
+    dialog.host.setText("ldap.test")
+    dialog.bind_dn.setText("cn=reader")
+    dialog.password.setText("secret")
+    dialog.test_connection_button.click()
+    qtbot.waitUntil(lambda: dialog._test_worker is None)
+
+    assert dialog.isVisible()
+    assert dialog.result() != QDialog.DialogCode.Accepted
+    assert "invalidCredentials (49): bind rejected" in dialog.test_status.text()
+    assert "invalidCredentials (49): bind rejected" in warnings[0][2]
+    dialog.reject()
 
 
 def test_wizard_rejects_invalid_profile_and_cancel_does_not_save(qtbot, tmp_path, monkeypatch):
@@ -2660,7 +3878,10 @@ def test_save_as_preserves_original_and_does_not_copy_secrets_or_tofu(qtbot, tmp
     vault = Vault()
     window = MainWindow(store=store, vault=vault)
     qtbot.addWidget(window)
+    window.configuration.preferences.profile_save_connection = "always"
     window._active_profile = window._selected_profile()
+    connected_profiles = []
+    monkeypatch.setattr(window, "_connect_profile", connected_profiles.append)
 
     def save_as(dialog):
         assert dialog.password.text() == "original-secret"
@@ -2679,6 +3900,7 @@ def test_save_as_preserves_original_and_does_not_copy_secrets_or_tofu(qtbot, tmp
     assert copied.profile_id not in window._session_passwords
     assert window._active_profile.profile_id == profile.profile_id
     assert window._selected_profile().profile_id == copied.profile_id
+    assert connected_profiles == [copied]
     window.close()
 
 
@@ -2709,6 +3931,7 @@ def test_save_as_stores_only_newly_entered_credentials(qtbot, tmp_path, monkeypa
     vault = Vault()
     window = MainWindow(store=store, vault=vault)
     qtbot.addWidget(window)
+    window.configuration.preferences.profile_save_connection = "never"
 
     def save_as(dialog):
         dialog.name.setText("copy")
@@ -2877,6 +4100,7 @@ def test_successful_connection_remembers_profile(qtbot, tmp_path, monkeypatch):
 
     window._connection_result({"profile_id": profile.profile_id, "entries": []})
 
+    assert window.directory_status_label.text() == "Directory: test"
     assert window.configuration.last_connected_profile_id == profile.profile_id
     assert store.load().last_connected_profile_id == profile.profile_id
     window.close()
@@ -2909,6 +4133,7 @@ def test_profile_edit_saves_credentials_in_vault_not_json(qtbot, tmp_path, monke
     vault = FakeVault()
     window = MainWindow(store=store, vault=vault)
     qtbot.addWidget(window)
+    window.configuration.preferences.profile_save_connection = "never"
     window._active_profile = window._selected_profile()
 
     def accept_edit(dialog):
@@ -3207,13 +4432,21 @@ def test_dialog_tls_trust_is_staged_until_save(
     dialog.name.setText("draft")
     dialog.host.setText("draft.test")
     dialog.transport.setCurrentIndex(1)
+    dialog.tls_validation.setCurrentIndex(
+        dialog.tls_validation.findData("allow_self_signed")
+    )
     dialog.base_dn.setEditText("dc=test")
     dialog.authentication_mode.setCurrentIndex(1)
     dialog.bind_dn.setText("cn=draft")
     dialog.password.setText("secret")
     if isinstance(dialog, ProfileWizard):
         dialog.next_button.click()
-    dialog.test_authentication_button.click()
+    test_button = (
+        dialog.test_connection_button
+        if isinstance(dialog, ProfileWizard)
+        else dialog.test_authentication_button
+    )
+    test_button.click()
     qtbot.waitUntil(lambda: dialog._test_worker is None)
     assert not bound
     if not accept_trust:
@@ -3221,7 +4454,11 @@ def test_dialog_tls_trust_is_staged_until_save(
         assert "not trusted" in dialog.test_status.text()
         return
     assert dialog.trusted_certificate == certificate
-    dialog.test_authentication_button.click()
+    assert (
+        "Test Connection again" if isinstance(dialog, ProfileWizard)
+        else "Test authentication again"
+    ) in dialog.test_status.text()
+    test_button.click()
     qtbot.waitUntil(lambda: dialog._test_worker is None)
     assert len(bound) == 1
     assert not bound[0].exists()

@@ -3,6 +3,7 @@ import pytest
 from datasifter.config import DirectoryProfile
 from datasifter.session_commands import (
     CONNECT,
+    COUNT_OBJECTS,
     COUNT_PEOPLE,
     CURRENT_TARGET,
     DISCONNECT,
@@ -33,6 +34,9 @@ from datasifter.session_commands import (
         ("What directory am I connected to?", SessionCommand(CURRENT_TARGET)),
         ("How many people in the directory?", SessionCommand(COUNT_PEOPLE)),
         ("count users", SessionCommand(COUNT_PEOPLE)),
+        ("Count directory objects", SessionCommand(COUNT_OBJECTS)),
+        ("How many entries are in the directory?", SessionCommand(COUNT_OBJECTS)),
+        ("count entries", SessionCommand(COUNT_OBJECTS)),
         ("Show directory stats", SessionCommand(MONITOR)),
         ("Show stats (cn=monitor)", SessionCommand(MONITOR)),
         ("show monitor", SessionCommand(MONITOR)),

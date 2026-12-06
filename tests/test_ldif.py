@@ -264,6 +264,7 @@ def test_modify_entry_ordered_preserves_operations(monkeypatch):
 
     service = LDAPService.__new__(LDAPService)
     service.profile = type("Profile", (), {"read_only": False})()
+    service.audit_log = None
 
     class FakeConnection:
         def __init__(self):

@@ -1,7 +1,7 @@
 # DataSifter cryptographic bill of materials
 
 Application version: **0.010**
-Generated: 2026-12-04T15:58:32.448878+00:00
+Generated: 2026-12-06T23:21:37.212989+00:00
 
 CycloneDX 1.6 CBOM generated from cryptographic algorithms and protocols observed in
 the application source. Installed provider versions are included when resolved by

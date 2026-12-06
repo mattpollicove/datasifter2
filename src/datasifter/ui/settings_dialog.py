@@ -5,6 +5,7 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -26,6 +27,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, preferences: Preferences, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._confirmation_prompts_reset_requested = False
         self.setWindowTitle("DataSifter settings")
         self.resize(680, 460)
         layout = QVBoxLayout(self)
@@ -84,9 +86,15 @@ class SettingsDialog(QDialog):
             self.ai_confirmation, self.delete_confirmation, self.rename_confirmation
         ):
             safety_layout.addWidget(checkbox)
+        self.reset_confirmation_prompts_button = QPushButton("Reset Confirmation Prompts")
+        self.reset_confirmation_prompts_button.clicked.connect(
+            self._reset_confirmation_prompts
+        )
+        safety_layout.addWidget(self.reset_confirmation_prompts_button)
         safety_notice = QLabel(
-            "Data Lens session confirmation overrides remain available in the Settings "
-            "menu. Filter validation and model integrity checks always remain active."
+            "Reset restores all confirmation prompts and clears session overrides when you "
+            "save. Data Lens session confirmation overrides are also available in the "
+            "Settings menu."
         )
         safety_notice.setWordWrap(True)
         safety_layout.addWidget(safety_notice)
@@ -104,6 +112,26 @@ class SettingsDialog(QDialog):
         appearance_layout.addStretch()
         self.tabs.addTab(appearance, "Appearance")
 
+        profiles = QWidget()
+        profiles_layout = QVBoxLayout(profiles)
+        profiles_layout.addWidget(QLabel("After saving a profile:"))
+        self.profile_save_connection = QComboBox()
+        for label, behavior in (
+            ("Ask", "ask"),
+            ("Always Connect", "always"),
+            ("Never Connect", "never"),
+        ):
+            self.profile_save_connection.addItem(label, behavior)
+        self.profile_save_connection.setCurrentIndex(
+            self.profile_save_connection.findData(preferences.profile_save_connection)
+        )
+        profiles_layout.addWidget(self.profile_save_connection)
+        profiles_layout.addWidget(
+            QLabel("Applies after adding a profile, editing one, or using Save As.")
+        )
+        profiles_layout.addStretch()
+        self.tabs.addTab(profiles, "Profiles")
+
         self.busy_status = QLabel()
         layout.addWidget(self.busy_status)
         self.buttons = QDialogButtonBox(
@@ -112,6 +140,16 @@ class SettingsDialog(QDialog):
         self.buttons.accepted.connect(self.save_requested)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+
+    @property
+    def confirmation_prompts_reset_requested(self) -> bool:
+        return self._confirmation_prompts_reset_requested
+
+    def _reset_confirmation_prompts(self) -> None:
+        self._confirmation_prompts_reset_requested = True
+        self.ai_confirmation.setChecked(True)
+        self.delete_confirmation.setChecked(True)
+        self.rename_confirmation.setChecked(True)
 
     def set_busy(self, busy: bool, ai_enabled: bool, approved: bool) -> None:
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(not busy)

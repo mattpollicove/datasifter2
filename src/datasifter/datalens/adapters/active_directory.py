@@ -69,6 +69,26 @@ ACCOUNT_DISABLED = 0x00000002
 # LDAP_MATCHING_RULE_BIT_AND: true when every bit of the assertion value is set.
 _BIT_AND_RULE = "1.2.840.113556.1.4.803"
 PASSWORD_NOT_REQUIRED = 0x00000020
+AD_GROUP_TYPE_VALUES = {
+    ("security", "global"): -2147483646,
+    ("security", "domain_local"): -2147483644,
+    ("security", "universal"): -2147483640,
+    ("distribution", "global"): 2,
+    ("distribution", "domain_local"): 4,
+    ("distribution", "universal"): 8,
+}
+
+
+def encode_ad_group_type(category: str, scope: str) -> int:
+    """Return AD's signed groupType value for an explicit category and scope."""
+    key = (category.casefold(), scope.casefold().replace(" ", "_"))
+    try:
+        return AD_GROUP_TYPE_VALUES[key]
+    except KeyError as error:
+        raise ValueError("Choose Security or Distribution and a supported group scope.") from error
+
+
+_SUPPORTED_AD_GROUP_TYPES = frozenset(AD_GROUP_TYPE_VALUES.values())
 
 # The longest sAMAccountName the domain accepts for a user (pre-Windows 2000 logon name).
 _MAX_USER_SAM_ACCOUNT_NAME = 20
@@ -166,6 +186,15 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
     ) -> AttributeChange | None:
         return self.account_control_change(entry, disabled=disabled)
 
+    def account_unlock_change(
+        self, entry: DirectoryEntry, *, cancelled: Event | None = None
+    ) -> AttributeChange | None:
+        if self.account_status(entry).locked is not True:
+            return None
+        return AttributeChange(
+            attribute="lockoutTime", operation=ChangeOperation.REPLACE, values=(0,)
+        )
+
     def account_status(self, entry: DirectoryEntry) -> AccountStatus:
         control = entry.first("userAccountControl")
         enabled: bool | None = None
@@ -207,6 +236,7 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
         attributes: Mapping[str, tuple[WritableValue, ...]],
         issues: IssueCollector,
     ) -> None:
+        super()._validate_create(plan, attributes, issues)
         values = {name.casefold(): entry_values for name, entry_values in attributes.items()}
         classes = {str(value).casefold() for value in values.get("objectclass", ())}
 
@@ -223,6 +253,29 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
                 f"use a DN that starts with {expected.upper()}=.",
             )
 
+        if "group" in classes:
+            group_type = values.get("grouptype")
+            if not group_type:
+                issues.error(
+                    IssueCode.MISSING_REQUIRED_ATTRIBUTE,
+                    "Choose a group category (Security or Distribution) and scope "
+                    "(Global, Domain Local, or Universal).",
+                    attribute="groupType",
+                )
+            else:
+                try:
+                    value = int(group_type[0])
+                except (TypeError, ValueError):
+                    value = None
+                if value is not None and value >= 0x80000000:
+                    value -= 0x100000000
+                if value not in _SUPPORTED_AD_GROUP_TYPES:
+                    issues.error(
+                        IssueCode.INVALID_VALUE,
+                        "groupType must select Security or Distribution and a supported scope.",
+                        attribute="groupType",
+                    )
+
         has_password = self._check_password_attributes(values, issues)
         if "user" in classes and "computer" not in classes:
             self._check_new_user(values, has_password, issues)
@@ -235,9 +288,9 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
     ) -> None:
         account_name = values.get("samaccountname")
         if account_name is None:
-            issues.warning(
+            issues.error(
                 IssueCode.MISSING_REQUIRED_ATTRIBUTE,
-                "No sAMAccountName was given; Active Directory will generate a random one.",
+                "sAMAccountName is required for an Active Directory user.",
                 attribute="sAMAccountName",
             )
         elif len(str(account_name[0])) > _MAX_USER_SAM_ACCOUNT_NAME:
@@ -246,6 +299,12 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
                 f"sAMAccountName is limited to {_MAX_USER_SAM_ACCOUNT_NAME} characters "
                 "for a user.",
                 attribute="sAMAccountName",
+            )
+        if values.get("userprincipalname") is None:
+            issues.error(
+                IssueCode.MISSING_REQUIRED_ATTRIBUTE,
+                "userPrincipalName is required for an Active Directory user.",
+                attribute="userPrincipalName",
             )
         if has_password:
             return
@@ -279,6 +338,7 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
         after: DirectoryEntry,
         issues: IssueCollector,
     ) -> None:
+        super()._validate_update(plan, before, after, issues)
         self._check_password_attributes(
             {base_attribute_name(change.attribute): change.values for change in plan.changes},
             issues,
@@ -296,16 +356,7 @@ class ActiveDirectoryAdapter(DirectoryAdapter):
                 "Active Directory sets passwords through unicodePwd, not userPassword.",
                 attribute="userPassword",
             )
-        if "unicodepwd" not in values:
-            return False
-        if self._service.profile.transport == "plain":
-            issues.error(
-                IssueCode.INSECURE_TRANSPORT,
-                "Active Directory accepts passwords only over LDAPS or StartTLS; this "
-                "profile uses plain LDAP.",
-                attribute="unicodePwd",
-            )
-        return True
+        return "unicodepwd" in values
 
     def _validate_delete(
         self,

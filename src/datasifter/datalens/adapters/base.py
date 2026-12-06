@@ -228,6 +228,12 @@ class DirectoryAdapter(ABC):
         this directory offers no attribute with which to do it.
         """
 
+    def account_unlock_change(
+        self, entry: DirectoryEntry, *, cancelled: Event | None = None
+    ) -> AttributeChange | None:
+        """Return the backend-specific change that unlocks an account, if supported."""
+        return None
+
     def group_filter(self, identifier: str | None = None) -> str:
         """Return a filter for groups, optionally matching one name exactly."""
         groups = self._group_class_filter()
@@ -303,9 +309,14 @@ class DirectoryAdapter(ABC):
         Results are paged. When ``spec.size_limit`` is set, the search stops early
         and ``truncated`` tells whether more entries matched.
         """
-        base_dn = spec.base_dn or self.base_dn
-        if not base_dn:
-            raise ValueError("The search has no base DN and the profile does not define one.")
+        profile_base_dn = self.base_dn
+        if not profile_base_dn:
+            raise ValueError("The profile must define a Base DN before searching.")
+        base_dn = spec.base_dn or profile_base_dn
+        if not is_same_or_descendant(base_dn, profile_base_dn):
+            raise ValueError(
+                "The search base must be the configured profile Base DN or one of its descendants."
+            )
         limit = spec.size_limit
         raw_entries = self._service.search(
             base_dn,
@@ -669,12 +680,35 @@ class DirectoryAdapter(ABC):
         attributes: Mapping[str, tuple[WritableValue, ...]],
         issues: IssueCollector,
     ) -> None:
-        """Add backend-specific issues for a create. ``attributes`` is what will be written."""
+        """Add common issues for a create. ``attributes`` is what will be written."""
+        self._validate_password_transport(attributes, issues)
 
     def _validate_update(
         self, plan: UpdatePlan, before: DirectoryEntry, after: DirectoryEntry, issues: IssueCollector
     ) -> None:
-        """Add backend-specific issues for an update."""
+        """Add common issues for an update."""
+        self._validate_password_transport(
+            {change.attribute: change.values for change in plan.changes}, issues
+        )
+
+    def _validate_password_transport(
+        self, attributes: Mapping[str, Sequence[WritableValue]], issues: IssueCollector
+    ) -> None:
+        if self._service.profile.transport != "plain":
+            return
+        for attribute in attributes:
+            name = base_attribute_name(attribute).casefold()
+            if name not in {"userpassword", "unicodepwd"}:
+                continue
+            if self.backend is DirectoryBackend.ACTIVE_DIRECTORY and name == "userpassword":
+                continue
+            issues.error(
+                IssueCode.INSECURE_TRANSPORT,
+                "Password resets are blocked over plain LDAP because credentials would be "
+                "sent without encryption; Active Directory may reject them with "
+                "WILL_NOT_PERFORM. Use LDAPS or StartTLS.",
+                attribute=attribute,
+            )
 
     def _validate_delete(
         self,

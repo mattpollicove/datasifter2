@@ -91,14 +91,35 @@ class LiveTarget:
         """Attributes of a valid person on this backend, without the naming value."""
         if self.backend is AD:
             # The account name must be unique in the whole domain.
-            return {"objectClass": ["user"], "sAMAccountName": [f"dsl{uuid.uuid4().hex[:12]}"]}
-        return {"objectClass": ["inetOrgPerson"], "sn": ["Live"]}
+            account_name = f"dsl{uuid.uuid4().hex[:12]}"
+            return {
+                "objectClass": ["user"],
+                "sAMAccountName": [account_name],
+                "userPrincipalName": [self._user_principal_name(account_name)],
+            }
+        return {
+            "objectClass": ["inetOrgPerson"],
+            "sn": ["Live"],
+            "uid": [f"dsl{uuid.uuid4().hex[:12]}"],
+        }
 
     def details(self) -> dict[str, str]:
         """What a new user needs beyond a name, in everyday terms."""
         if self.backend is AD:
-            return {"sam account name": f"dsl{uuid.uuid4().hex[:12]}"}
-        return {"last name": "Live"}
+            account_name = f"dsl{uuid.uuid4().hex[:12]}"
+            return {
+                "sam account name": account_name,
+                "user principal name": self._user_principal_name(account_name),
+            }
+        return {"last name": "Live", "uid": f"dsl{uuid.uuid4().hex[:12]}"}
+
+    def _user_principal_name(self, account_name: str) -> str:
+        domain = ".".join(
+            component.strip()[3:]
+            for component in self.settings["base_dn"].split(",")
+            if component.strip().casefold().startswith("dc=")
+        )
+        return f"{account_name}@{domain}"
 
     def new_user(self, resolver: DirectoryResolver, name: str, container: str | None = None,
                  **attributes: str) -> str:
@@ -245,15 +266,21 @@ def test_previews_agree_with_the_real_schema(target):
 
     bare = target.child("lens-bare")
     if target.backend is AD:
-        # The domain controller fills in what its schema calls required, so an
-        # entry with only an object class is accepted, by the preview and by AD.
+        # Application requirements are stricter than the attributes a domain
+        # controller may generate automatically.
         result = adapter.create_entry(bare, {"objectClass": ["user"]})
-        assert result.preview.can_apply
-        adapter.create_entry(bare, {"objectClass": ["user"]}, dry_run=False, confirmed=True)
-        assert adapter.get_entry(bare) is not None
-    else:
-        result = adapter.create_entry(bare, {"objectClass": ["inetOrgPerson"]})
         assert errors(result) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
+        assert {issue.attribute for issue in result.preview.issues} == {
+            "sAMAccountName",
+            "userPrincipalName",
+        }
+        assert adapter.get_entry(bare) is None
+    else:
+        result = adapter.create_entry(
+            bare, {"objectClass": ["inetOrgPerson"], "uid": "lens-bare"}
+        )
+        assert errors(result) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
+        assert {issue.attribute for issue in result.preview.issues} == {"sn"}
         with pytest.raises(LDAPOperationError):
             adapter._service.add_entry(bare, {"objectClass": ["inetOrgPerson"], "cn": ["x"]})
 
@@ -414,9 +441,9 @@ def test_requests_by_name_are_resolved_planned_and_applied(target):
 
     # A user needs more than a name; the engine says what, rather than inventing it.
     incomplete = resolver.prepare_create(EntryKind.USER, ada, container=target.sandbox)
-    assert [prompt.field for prompt in incomplete.clarifications] == [
-        "sAMAccountName" if target.backend is AD else "sn"
-    ]
+    assert {prompt.field for prompt in incomplete.clarifications} == (
+        {"sAMAccountName", "userPrincipalName"} if target.backend is AD else {"sn", "uid"}
+    )
     ada_dn = target.new_user(resolver, ada, email=f"{ada}@lens.example")
     grace_dn = target.new_user(resolver, grace)
 

@@ -8,16 +8,20 @@ OpenLDAP, 389 Directory Server, PingDirectory and OpenDJ: people are
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from threading import Event
 
-from datasifter.datalens.adapters.base import DirectoryAdapter
+from datasifter.datalens.adapters.base import DirectoryAdapter, IssueCollector
 from datasifter.datalens.models import (
     AccountState,
     AccountStatus,
     AttributeChange,
     ChangeOperation,
+    CreatePlan,
     DirectoryBackend,
     DirectoryEntry,
+    IssueCode,
+    WritableValue,
 )
 
 # Group object class (lower case) -> the attribute that holds its members.
@@ -108,6 +112,49 @@ class StandardLdapAdapter(DirectoryAdapter):
             operation=ChangeOperation.REPLACE,
             values=(True,) if disabled else (),
         )
+
+    def account_unlock_change(
+        self, entry: DirectoryEntry, *, cancelled: Event | None = None
+    ) -> AttributeChange | None:
+        attributes = self.known_attributes((_LOCKED_ATTRIBUTE,), cancelled=cancelled)
+        if not attributes or entry.first(attributes[0]) is None:
+            return None
+        return AttributeChange(
+            attribute=attributes[0], operation=ChangeOperation.DELETE
+        )
+
+    def _validate_create(
+        self,
+        plan: CreatePlan,
+        attributes: Mapping[str, tuple[WritableValue, ...]],
+        issues: IssueCollector,
+    ) -> None:
+        super()._validate_create(plan, attributes, issues)
+        values = {name.casefold(): entry_values for name, entry_values in attributes.items()}
+        classes = {str(value).casefold() for value in values.get("objectclass", ())}
+        is_user = bool(classes & {"inetorgperson", "posixaccount"})
+        if not is_user:
+            return
+
+        missing_reported = {
+            issue.attribute.casefold()
+            for issue in issues.items
+            if issue.code is IssueCode.MISSING_REQUIRED_ATTRIBUTE and issue.attribute
+        }
+        if "posixaccount" in classes and "inetorgperson" not in classes:
+            issues.error(
+                IssueCode.MISSING_REQUIRED_ATTRIBUTE,
+                "posixAccount must be added to an inetOrgPerson entry.",
+                attribute="objectClass",
+            )
+        for attribute in ("cn", "sn", "uid"):
+            if values.get(attribute) or attribute in missing_reported:
+                continue
+            issues.error(
+                IssueCode.MISSING_REQUIRED_ATTRIBUTE,
+                f"{attribute} is required for a Standard LDAP user.",
+                attribute=attribute,
+            )
 
     def member_attribute(self, group: DirectoryEntry) -> str:
         for object_class, attribute in _MEMBER_ATTRIBUTES.items():

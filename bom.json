@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:5ee108a0-7503-450b-a904-073a377cfd5c",
+  "serialNumber": "urn:uuid:6bb5a9aa-c215-4a7c-be81-d54807210b83",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-04T15:58:32.424848+00:00",
+    "timestamp": "2026-12-06T23:21:37.187941+00:00",
     "component": {
       "type": "application",
       "bom-ref": "datasifter:0.010",
@@ -1318,7 +1318,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "fbdc81df546b312aa6ba6316c06b1bd6577e63b0b674aca556db51f1dcedda89"
+          "content": "804d015dfe6e8af0f1717b387f1edd15e3882da0d559a8c22a0419b4b20f24e4"
         }
       ],
       "properties": [
@@ -1386,7 +1386,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "7a78f64d021a7b293ea18ce79472b2e5a71b1ced3c91fc0aed05f99129a2f0dd"
+          "content": "e071fcdfedf56b4cb42214333e95de2fbfd9cb0a92d2a00714ef2de2007d772b"
         }
       ],
       "properties": [
@@ -1437,7 +1437,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e256e358afe510141f09e6033a0929fdc6df16379ca4a2fb9a5a04a0a5271ff5"
+          "content": "0c9f02f25787e79eb2bdd4ad0b1641f19ca1010fcc88c38cf25625d35c8c2ea6"
         }
       ],
       "properties": [
@@ -1454,7 +1454,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4d8b8d1f85f3a8cae92690c654c5b373ebac87d367f6d29ac13af20e5a8fb62c"
+          "content": "aeb2f7b57e0ee7d9cd7e02939154a4793175d11b45bd363b3bbe9117179787f9"
         }
       ],
       "properties": [
@@ -1471,7 +1471,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "aca33c757cdf928bbd1116e11bdf6051cb01d5eaa6191b53916e3a2aa034c8cb"
+          "content": "02bd1cebdcaef2830bd77734699ce5e72767f6483c2db32b3a429bc14f3f8c00"
         }
       ],
       "properties": [
@@ -1539,7 +1539,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e0652d6d6a23913d60bd3615e99efd62c88670eefd623e4ddc0f21a3265da4a0"
+          "content": "0d56e26423188b8df3e3121256a1c0a1a5d5047f25b0ee055df7fb40b38815b9"
         }
       ],
       "properties": [
@@ -1556,7 +1556,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "a324f23a8d8256a6a3de1653b8164db5aa6950dc6cc90e0c9c88325b150b3c78"
+          "content": "83bc502e81b737a2c9b443d5554af2d093f75e65e9f2ceccf670ce661912234d"
         }
       ],
       "properties": [
@@ -1573,7 +1573,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e4c6626f880ecfebe6b18027bd81fd5533a9b22b5861951f740a2acd8feef1ee"
+          "content": "8801485bc8922bacf01c667aed06eac09ed5842e179d2de59b21ed9e6c734c9d"
         }
       ],
       "properties": [
@@ -1590,7 +1590,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "f1ead54cae7a634fee0deeb84d18efb0efa65961a663177f43c4b630410808ae"
+          "content": "0a7e3b35053ce8d0a1d5468eb085e0b6ad119733a55d35da15c7802b1282b59a"
         }
       ],
       "properties": [
@@ -1670,12 +1670,29 @@
     },
     {
       "type": "file",
+      "bom-ref": "file:src/datasifter/directory/audit.py",
+      "name": "src/datasifter/directory/audit.py",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "233188fcfe83520f5dd1ac50aeb8ca7c8ba264e723efe834c28e7c462b8aa93c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "datasifter:category",
+          "value": "source"
+        }
+      ]
+    },
+    {
+      "type": "file",
       "bom-ref": "file:src/datasifter/directory/filters.py",
       "name": "src/datasifter/directory/filters.py",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "3a40cde57487c6b36aa9f912205e59961ad26e410ccaa7469736f50059a344b8"
+          "content": "25a6d862ba81c2e718852bef3017e95ab06a524826f8e8e6d76477d3eca15b67"
         }
       ],
       "properties": [
@@ -1709,7 +1726,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "b193eb1e7479457451c769e11cd3227a2313aa2ffdfa589b7ee010fb2a289feb"
+          "content": "542f72a6c38d566aa69219cb2fa0aa486cb3eb2144d0796d19a40bff919ebd8f"
         }
       ],
       "properties": [
@@ -1743,7 +1760,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e415925174a32c60d0748fa9567432de579afdd500018901f015761116c1a66a"
+          "content": "ec15ff87544283ebc91ee43ee3f33069c543ae2cc591de9bde146a8c563e6964"
         }
       ],
       "properties": [
@@ -1794,7 +1811,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4a98290ba1c0516bea2aeba54571027f72c2bb5bcfddbb6ed6cc7f8121f0e5c8"
+          "content": "017cbaf6d021bb9f74e5aa5247a32aedad6bf2f8028263d8b05e378f4db186ec"
         }
       ],
       "properties": [
@@ -1874,12 +1891,29 @@
     },
     {
       "type": "file",
+      "bom-ref": "file:src/datasifter/ui/help_guide.py",
+      "name": "src/datasifter/ui/help_guide.py",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "af2fb8a2dde73e3b673a14c230facbc9b278a498e8cb073633c35fe5a4fd1b59"
+        }
+      ],
+      "properties": [
+        {
+          "name": "datasifter:category",
+          "value": "source"
+        }
+      ]
+    },
+    {
+      "type": "file",
       "bom-ref": "file:src/datasifter/ui/main_window.py",
       "name": "src/datasifter/ui/main_window.py",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "c5528eff28667b8d85d166c1e92e9e5bd631c4cc61cf47162a3fbc5dacfbaf96"
+          "content": "e1ffcbf1aad94c890962f3e84787105feba5af3193e7e4033181576517f00385"
         }
       ],
       "properties": [
@@ -1913,7 +1947,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e9748ca929d5f77d02ead6e6d9022db7a4199e6482f4e538b5e0f59ab0ecd84b"
+          "content": "9a4a6aad36701acfd21434039fbd7163c57971756d213bc3d0e30bf66583e5ad"
         }
       ],
       "properties": [
@@ -1964,7 +1998,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "92f2870b5392849841590946357f54e960c4eda5e62b43073bd7820f76814e48"
+          "content": "27afdf34ed44e258383263f63bf1344efd6eb47cc15f8c9ea3afd2237bca0770"
         }
       ],
       "properties": [
@@ -2049,7 +2083,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "97dba8060bb3735773b34669f6aeb6ed5f9f1de621cbb698f1cbd3622fd29b25"
+          "content": "f943f276d13a053f4bc3796eb63ad34cc1e4dde7ef3a5bc28750bd71ef8c52a8"
         }
       ],
       "properties": [
@@ -2083,7 +2117,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "d4ac1ce84fa657c1492bca37a2f0a8f11a7bbcb31677dc5db12cc88c795134d9"
+          "content": "86e8f9219559ac37cd6473cb49c20c36a9e82dcf2a5e73280347a7574a6e4e27"
         }
       ],
       "properties": [
@@ -2100,7 +2134,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "69b47879c8ef90d5832fe11dbd3a908438d2085c7544d8fcda8087bc27eb9099"
+          "content": "1b2ec3ffac256095f0a6e4af9d36d588d915fe0994033b1bf58845d21e22bc79"
         }
       ],
       "properties": [
@@ -2117,7 +2151,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "2ecea24aeab745c7d521fbf0059cb5e9c6d5a55482a1ff1d922cbb52c73188f6"
+          "content": "11ae3a02d50494b7c68f81a0d0caca1afb188f952f5814ea4898dea9d4a9f8a6"
         }
       ],
       "properties": [
@@ -2134,7 +2168,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "01d861f8f7cd51210eaabdce7150518f3f3a446bbea1de6ffcd2d225e3b7ede7"
+          "content": "9cc1e1d73b3b1fbe70e1edf3374bba71b12bb3df9b11b364bad9506cb766ff12"
         }
       ],
       "properties": [
@@ -2151,7 +2185,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "573053ccb8dfa754a2dd2ee97836896ea54b3e96f33da7993f313085ad77812a"
+          "content": "cfae346525c512045413ffa3577754675d91333e2f574566fa5935970323c61e"
         }
       ],
       "properties": [
@@ -2168,7 +2202,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "befa8ffc96edf3142f3cb42d4ac1ac910a8461cbc5f74f6b29cf8e8d56054350"
+          "content": "ced71b87aec07d9e21b5b1de71e5f96645580f7b58c43d91f9b5c0e5c269a0c6"
         }
       ],
       "properties": [
@@ -2231,12 +2265,29 @@
     },
     {
       "type": "file",
+      "bom-ref": "file:tests/test_directory_audit.py",
+      "name": "tests/test_directory_audit.py",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c41bb2bf6e939e558395d1b27b7783fc744182cc2e5c4c8fabc736ad8e9e197e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "datasifter:category",
+          "value": "test"
+        }
+      ]
+    },
+    {
+      "type": "file",
       "bom-ref": "file:tests/test_directory_service.py",
       "name": "tests/test_directory_service.py",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "98f921d2328b128617149c309825f5bcadc9f97ec95ea278bb21da9d3439ce82"
+          "content": "c143f34916089c550b6411af8e9b6182d9bd2cf53437c56f5111c0188be5544c"
         }
       ],
       "properties": [
@@ -2253,7 +2304,24 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "bb0ef57173d04d60708516bcc79e0274edbde71c01aefa6994042ca5f1a13667"
+          "content": "a39b623c965a74a31ae60d57d4abbdd7a3a8b5ef444223096147e108e2a086b1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "datasifter:category",
+          "value": "test"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "file:tests/test_help_guide.py",
+      "name": "tests/test_help_guide.py",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2e6c965ac4bcb26167332d8dee6d03576b365c25d73675a0899cd1a595be2890"
         }
       ],
       "properties": [
@@ -2270,7 +2338,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "3bbc70daf89c60e3d31ce7d2f91505727e6ce50e9b66ef0a7531e1c3bd532c96"
+          "content": "7a359809205df57a1f66ce9dd467815b786caff7c8ea63fd95d33c7aa3a1dcb0"
         }
       ],
       "properties": [
@@ -2287,7 +2355,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "664cafda30a1ba9e91bb1ca49f26cfed2b95d3ce5073b3d82518cea0b54e6c16"
+          "content": "e0d49957cc3884a3ac052adbb975055cf17ef6b66d1e4762e3a90ab3e1964189"
         }
       ],
       "properties": [
@@ -2321,7 +2389,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "df347cf380c98f1caf639e0d7d05d6fee3073276a49d54b4e108b947d02b3b7a"
+          "content": "ab7958abc94b0df860f80303ba97887c86926eda1c3776abc250c0d4d4987d15"
         }
       ],
       "properties": [
@@ -2355,7 +2423,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "a05e3a74172b982c1281bd8fe1f59c6a4f1d414380f020d6963626c01b109975"
+          "content": "242c52d1a6228560490484b86aa4de201d1d490c266398b70158085a5c6d2b13"
         }
       ],
       "properties": [
@@ -2372,7 +2440,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "acb84f6101a386f6fb3c3a284187d31f289126cae0e3db38653075de14609b84"
+          "content": "00c05d1efebacbf1216cb4df3922f6bbd5ca3cac252706e6bb503d24930f3c4d"
         }
       ],
       "properties": [
@@ -2389,7 +2457,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "f1f1c687462aa15488271c59a7fb6f6309f83a50f87471b8fa10f1bfadc153c8"
+          "content": "e290591a926ec2dd1d57f53c791985487ef73a5c08d3dee469113546901f5867"
         }
       ],
       "properties": [
@@ -4923,6 +4991,7 @@
         "file:src/datasifter/datalens/service.py",
         "file:src/datasifter/diagnostics.py",
         "file:src/datasifter/directory/__init__.py",
+        "file:src/datasifter/directory/audit.py",
         "file:src/datasifter/directory/filters.py",
         "file:src/datasifter/directory/ldif.py",
         "file:src/datasifter/directory/service.py",
@@ -4935,6 +5004,7 @@
         "file:src/datasifter/ui/about_dialog.py",
         "file:src/datasifter/ui/data_lens.py",
         "file:src/datasifter/ui/data_lens_tab.py",
+        "file:src/datasifter/ui/help_guide.py",
         "file:src/datasifter/ui/main_window.py",
         "file:src/datasifter/ui/model_dialog.py",
         "file:src/datasifter/ui/settings_dialog.py",
@@ -4955,8 +5025,10 @@
         "file:tests/test_delete_identifier.py",
         "file:tests/test_delete_user.py",
         "file:tests/test_diagnostics.py",
+        "file:tests/test_directory_audit.py",
         "file:tests/test_directory_service.py",
         "file:tests/test_filters.py",
+        "file:tests/test_help_guide.py",
         "file:tests/test_ldif.py",
         "file:tests/test_live_datalens.py",
         "file:tests/test_live_ldap.py",

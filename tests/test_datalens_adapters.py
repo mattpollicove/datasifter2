@@ -31,7 +31,10 @@ from datasifter.datalens import (
     StandardLdapAdapter,
     detect_backend,
 )
-from datasifter.datalens.adapters.active_directory import encode_unicode_pwd
+from datasifter.datalens.adapters.active_directory import (
+    encode_ad_group_type,
+    encode_unicode_pwd,
+)
 from datasifter.directory.service import LDAPOperationError
 
 STANDARD = DirectoryBackend.STANDARD_LDAP
@@ -59,6 +62,13 @@ def test_search_uses_profile_base_and_reports_truncation(directory):
         SearchSpec(base_dn="ou=People,dc=test", scope="base", attributes=["ou"])
     )
     assert [entry.dn for entry in scoped.entries] == ["ou=People,dc=test"]
+
+
+def test_search_rejects_base_outside_profile_scope(directory):
+    adapter = directory.adapter()
+
+    with pytest.raises(ValueError, match="configured profile Base DN"):
+        adapter.search_entries(SearchSpec(base_dn="dc=other"))
 
 
 def test_get_entry_distinguishes_missing_entries_from_failures(directory, monkeypatch):
@@ -348,7 +358,7 @@ def test_move_refuses_impossible_destinations(directory):
 # Secrets
 # ----------------------------------------------------------------------
 def test_results_and_errors_never_carry_password_values(standard):
-    adapter = standard.adapter()
+    adapter = standard.adapter(transport="ldaps")
     dn = "cn=Grace,ou=People,dc=test"
     attributes = {**standard.person("Grace"), "userPassword": "open-sesame"}
 
@@ -370,9 +380,38 @@ def test_results_and_errors_never_carry_password_values(standard):
 # ----------------------------------------------------------------------
 def test_standard_create_requires_attributes_the_schema_demands(standard):
     adapter = standard.adapter()
-    result = adapter.create_entry("cn=Grace,ou=People,dc=test", {"objectClass": "inetOrgPerson"})
+    result = adapter.create_entry(
+        "cn=Grace,ou=People,dc=test", {"objectClass": "inetOrgPerson", "uid": "grace"}
+    )
     assert errors(result) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
     assert [issue.attribute for issue in result.preview.issues] == ["sn"]
+
+    missing_uid = adapter.create_entry(
+        "cn=Grace,ou=People,dc=test",
+        {"objectClass": "inetOrgPerson", "sn": "Hopper"},
+    )
+    assert "uid" in {issue.attribute for issue in missing_uid.preview.issues}
+
+    missing_cn = adapter.create_entry(
+        "uid=grace,ou=People,dc=test",
+        {"objectClass": "inetOrgPerson", "sn": "Hopper", "uid": "grace"},
+    )
+    assert "cn" in {issue.attribute for issue in missing_cn.preview.issues}
+
+    posix_without_base_class = adapter.create_entry(
+        "cn=Grace,ou=People,dc=test",
+        {
+            "objectClass": ["posixAccount"],
+            "sn": "Hopper",
+            "uid": "grace",
+            "uidNumber": 1000,
+            "gidNumber": 1000,
+            "homeDirectory": "/home/grace",
+        },
+    )
+    assert "objectClass" in {
+        issue.attribute for issue in posix_without_base_class.preview.issues
+    }
 
     removing = adapter.update_entry(ADA, [change("sn", "delete")])
     assert errors(removing) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
@@ -406,19 +445,76 @@ def test_standard_group_members_and_account_status(standard):
 # ----------------------------------------------------------------------
 # Active Directory
 # ----------------------------------------------------------------------
-def test_ad_new_user_without_account_name_or_password_is_allowed_with_warnings(active_directory):
+def test_ad_new_user_requires_account_names_and_without_password_is_disabled(
+    active_directory,
+):
     adapter = active_directory.adapter()
     result = adapter.create_entry("CN=Grace Hopper,ou=People,dc=test", {"objectClass": "user"})
-    # The schema marks instanceType, objectCategory and others as required, but the
-    # domain controller supplies them, so they are not reported as missing.
-    assert result.preview.can_apply
-    assert warnings(result) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE, IssueCode.ACCOUNT_STATE}
+    assert errors(result) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
+    assert {
+        issue.attribute
+        for issue in result.preview.issues
+        if issue.code is IssueCode.MISSING_REQUIRED_ATTRIBUTE
+    } == {
+        "sAMAccountName",
+        "userPrincipalName",
+    }
+
+    complete_identity = adapter.create_entry(
+        "CN=Grace Hopper,ou=People,dc=test",
+        {
+            "objectClass": "user",
+            "sAMAccountName": "ghopper",
+            "userPrincipalName": "ghopper@example.test",
+        },
+    )
+    assert complete_identity.preview.can_apply
+    assert warnings(complete_identity) == {IssueCode.ACCOUNT_STATE}
+
+
+@pytest.mark.parametrize(
+    ("category", "scope", "expected"),
+    [
+        ("security", "global", -2147483646),
+        ("security", "domain_local", -2147483644),
+        ("security", "universal", -2147483640),
+        ("distribution", "global", 2),
+        ("distribution", "domain_local", 4),
+        ("distribution", "universal", 8),
+    ],
+)
+def test_ad_group_type_values_require_supported_explicit_choices(category, scope, expected):
+    assert encode_ad_group_type(category, scope) == expected
+
+
+def test_ad_group_creation_requires_supported_group_type(active_directory):
+    adapter = active_directory.adapter()
+    dn = "cn=Engineers,ou=Staff,dc=test"
+
+    missing = adapter.create_entry(dn, {"objectClass": ["top", "group"]})
+    assert errors(missing) == {IssueCode.MISSING_REQUIRED_ATTRIBUTE}
+    assert missing.preview.issues[0].attribute == "groupType"
+
+    unsupported = adapter.create_entry(
+        dn, {"objectClass": ["top", "group"], "groupType": 1}
+    )
+    assert errors(unsupported) == {IssueCode.INVALID_VALUE}
+    assert unsupported.preview.issues[0].attribute == "groupType"
+
+    valid = adapter.create_entry(
+        dn, {"objectClass": ["top", "group"], "groupType": -2147483646}
+    )
+    assert valid.preview.can_apply
 
 
 def test_ad_rejects_requests_the_domain_controller_refuses(active_directory):
     adapter = active_directory.adapter()
     dn = "CN=Grace Hopper,ou=People,dc=test"
-    user = {"objectClass": "user", "sAMAccountName": "ghopper"}
+    user = {
+        "objectClass": "user",
+        "sAMAccountName": "ghopper",
+        "userPrincipalName": "ghopper@example.test",
+    }
 
     def create(dn=dn, **extra):
         return adapter.create_entry(dn, {**user, **extra})
@@ -449,7 +545,8 @@ def test_ad_writes_passwords_encoded_over_tls_and_redacts_them(active_directory)
     dn = "CN=Grace Hopper,ou=People,dc=test"
     result = adapter.create_entry(
         dn,
-        {"objectClass": "user", "sAMAccountName": "ghopper", "userAccountControl": 512,
+        {"objectClass": "user", "sAMAccountName": "ghopper",
+         "userPrincipalName": "ghopper@example.test", "userAccountControl": 512,
          "unicodePwd": "Tr1cky-Pass"},
         dry_run=False,
         confirmed=True,

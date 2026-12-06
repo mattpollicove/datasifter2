@@ -18,6 +18,11 @@ class ConfigurationError(RuntimeError):
     """Raised when local configuration or credential storage cannot be used safely."""
 
 
+TLS_CERTIFICATE_VALIDATION_MODES = frozenset(
+    {"verify", "custom_ca", "allow_self_signed"}
+)
+
+
 def configuration_directory() -> Path:
     if os.name == "nt":
         app_data = os.environ.get("APPDATA")
@@ -37,6 +42,8 @@ class DirectoryProfile:
     bind_dn: str = ""
     base_dn: str = ""
     ca_certificate: str = ""
+    tls_validation: str = "verify"
+    chase_referrals: bool = False
     client_certificate: str = ""
     client_key: str = ""
     tofu_fingerprint: str = ""
@@ -56,6 +63,20 @@ class DirectoryProfile:
             "ldaps",
         }:
             raise ValueError("Transport must be plain, starttls, or ldaps.")
+        if not isinstance(self.ca_certificate, str):
+            raise TypeError("Profile directory settings must be strings.")
+        if not isinstance(self.tls_validation, str):
+            raise TypeError("TLS validation mode must be a string.")
+        if self.ca_certificate and self.tls_validation == "verify":
+            self.tls_validation = "custom_ca"
+        if self.tls_validation not in TLS_CERTIFICATE_VALIDATION_MODES:
+            raise ValueError("TLS validation must be verify, custom_ca, or allow_self_signed.")
+        if self.tls_validation == "custom_ca" and not self.ca_certificate.strip():
+            raise ValueError("Custom CA validation requires a CA certificate path.")
+        if self.tls_validation != "custom_ca" and self.ca_certificate:
+            raise ValueError("A custom CA path can only be used with custom_ca validation.")
+        if not isinstance(self.chase_referrals, bool):
+            raise TypeError("Chase LDAP referrals setting must be a boolean.")
         if not isinstance(self.authentication_mode, str) or self.authentication_mode not in {
             "anonymous",
             "simple",
@@ -98,6 +119,13 @@ class DirectoryProfile:
     def from_dict(cls, data: dict[str, Any]) -> DirectoryProfile:
         allowed = {field_name for field_name in cls.__dataclass_fields__}
         values = {key: value for key, value in data.items() if key in allowed}
+        if "tls_validation" not in values:
+            if values.get("ca_certificate"):
+                values["tls_validation"] = "custom_ca"
+            elif values.get("transport", "plain") == "plain":
+                values["tls_validation"] = "verify"
+            else:
+                values["tls_validation"] = "allow_self_signed"
         return cls(**values)
 
 
@@ -111,6 +139,7 @@ class Preferences:
     require_delete_confirmation: bool = True
     require_rename_confirmation: bool = True
     highlight_search_attributes: bool = True
+    profile_save_connection: str = "ask"
 
     def __post_init__(self) -> None:
         if not isinstance(self.ai_enabled, bool):
@@ -128,6 +157,12 @@ class Preferences:
             for value in (self.model_path, self.model_sha256, self.model_provenance)
         ):
             raise TypeError("Local model settings must be strings.")
+        if not isinstance(self.profile_save_connection, str):
+            raise TypeError("Profile save connection behavior must be a string.")
+        if self.profile_save_connection not in {"ask", "always", "never"}:
+            raise ValueError(
+                "Profile save connection behavior must be 'ask', 'always', or 'never'."
+            )
 
 
 @dataclass(slots=True)

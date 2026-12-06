@@ -1,4 +1,5 @@
 import socket
+import ssl
 from contextlib import contextmanager
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from datasifter.config import DirectoryProfile
+from datasifter.directory.filters import FilterSyntaxError
 from datasifter.directory.service import (
     MODIFY_REPLACE,
     LDAPOperationError,
@@ -19,6 +21,18 @@ from datasifter.directory.service import (
 
 def test_dn_depth_ignores_escaped_commas():
     assert _dn_depth(r"cn=Last\, First,ou=People,dc=example") == 3
+
+
+def test_search_rejects_raw_nul_before_connecting(monkeypatch):
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    service = LDAPService(profile, None)
+
+    def unexpected_connection(*_args, **_kwargs):
+        pytest.fail("invalid filters must be rejected before connecting")
+
+    monkeypatch.setattr(service, "_connection", unexpected_connection)
+    with pytest.raises(FilterSyntaxError, match="NUL"):
+        service.search("dc=test", "(cn=raw\x00nul)")
 
 
 def test_count_entries_checks_all_pages_and_server_errors(monkeypatch):
@@ -43,14 +57,14 @@ def test_count_entries_checks_all_pages_and_server_errors(monkeypatch):
             "controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": cookie}}},
         }
 
-    connection = FakeConnection([page(2, b"next"), page(1, b"")])
+    connection = FakeConnection([page(1000, b"next"), page(1000, b"last"), page(1, b"")])
 
     @contextmanager
     def context(*_args):
         yield connection
 
     monkeypatch.setattr(service, "_connection", context)
-    assert service.count_entries("dc=test", "(objectClass=person)") == 3
+    assert service.count_entries("dc=test", "(objectClass=*)") == 2001
     connection.pages = iter([page(0, b"")])
     assert service.count_entries("dc=test", "(objectClass=person)") == 0
     connection.pages = iter([([], {"result": 4, "description": "size limit exceeded"})])
@@ -64,12 +78,48 @@ def test_count_entries_checks_all_pages_and_server_errors(monkeypatch):
         service.count_entries("dc=test", "(objectClass=person)")
 
 
+@pytest.mark.parametrize(
+    ("scope", "expected_scope_name"),
+    [("base", "BASE"), ("level", "LEVEL"), ("subtree", "SUBTREE")],
+)
+def test_count_entries_uses_selected_ldap_scope(monkeypatch, scope, expected_scope_name):
+    profile = DirectoryProfile(name="test", host="ldap.test", base_dn="dc=test")
+    service = LDAPService(profile, None)
+
+    class FakeConnection:
+        def __init__(self):
+            self.entries = []
+            self.result = {
+                "result": 0,
+                "controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": b""}}},
+            }
+
+        def search(self, **kwargs):
+            self.search_scope = kwargs["search_scope"]
+
+    connection = FakeConnection()
+
+    @contextmanager
+    def context(*_args):
+        yield connection
+
+    monkeypatch.setattr(service, "_connection", context)
+    service.count_entries("dc=test", "(objectClass=person)", scope=scope)
+
+    from ldap3 import BASE, LEVEL, SUBTREE
+
+    expected_scopes = {"BASE": BASE, "LEVEL": LEVEL, "SUBTREE": SUBTREE}
+    assert connection.search_scope == expected_scopes[expected_scope_name]
+
+
 def test_read_only_profile_blocks_mutations_before_connecting(monkeypatch):
+    from datasifter.directory.ldif import LDIFModification
+
     profile = DirectoryProfile(name="readonly", host="ldap.test", read_only=True)
     service = LDAPService(profile, None)
 
     @contextmanager
-    def unexpected_connection():
+    def unexpected_connection(*_args, **_kwargs):
         raise AssertionError("read-only guard should run before connecting")
         yield
 
@@ -77,6 +127,9 @@ def test_read_only_profile_blocks_mutations_before_connecting(monkeypatch):
     mutations = [
         lambda: service.add_entry("cn=one,dc=test", {"objectClass": ["top"]}),
         lambda: service.modify_entry("cn=one,dc=test", {"cn": [("replace", ["two"])]}),
+        lambda: service.modify_entry_ordered(
+            "cn=one,dc=test", [LDIFModification("replace", "cn", ("two",))]
+        ),
         lambda: service.delete_entry("cn=one,dc=test"),
         lambda: service.move_entry("cn=one,dc=test", "cn=two"),
         lambda: service.change_password("cn=one,dc=test", "new-secret"),
@@ -112,7 +165,7 @@ def test_modify_entry_maps_named_operations_to_ldap_constants(monkeypatch):
 
 
 def test_modify_protocol_log_redacts_attribute_values(monkeypatch, caplog):
-    profile = DirectoryProfile(name="write", host="ldap.test")
+    profile = DirectoryProfile(name="write", host="ldap.test", transport="ldaps")
     service = LDAPService(profile, None)
 
     class FakeConnection:
@@ -149,6 +202,34 @@ def test_modify_protocol_log_redacts_attribute_values(monkeypatch, caplog):
     assert "<redacted>" in caplog.text
     assert "'type': 'modifyRequest'" in caplog.text
     assert "sensitive-value" not in caplog.text
+
+
+def test_plain_ldap_rejects_password_writes_before_connecting(monkeypatch):
+    from datasifter.directory.ldif import LDIFModification
+
+    service = LDAPService(DirectoryProfile(name="plain", host="ldap.test"), None)
+
+    def unexpected_connection(*_args, **_kwargs):
+        raise AssertionError("password writes must be blocked before connecting")
+
+    monkeypatch.setattr(service, "_connection", unexpected_connection)
+    operations = (
+        lambda: service.add_entry(
+            "cn=one,dc=test",
+            {"objectClass": ["person"], "cn": ["one"], "userPassword": ["secret"]},
+        ),
+        lambda: service.modify_entry(
+            "cn=one,dc=test", {"userPassword": [("replace", ["secret"])]}
+        ),
+        lambda: service.modify_entry_ordered(
+            "cn=one,dc=test",
+            [LDIFModification("replace", "unicodePwd", ("secret",))],
+        ),
+        lambda: service.change_password("cn=one,dc=test", "secret"),
+    )
+    for operation in operations:
+        with pytest.raises(LDAPOperationError, match="WILL_NOT_PERFORM"):
+            operation()
 
 
 def test_protocol_log_survives_ldap3_rendering_of_extensible_matches(caplog):
@@ -612,11 +693,15 @@ def test_authentication_test_surfaces_bind_failure(monkeypatch):
         service.test_authentication()
 
 
-def test_authentication_uses_starttls_before_binding_and_closes_connection(monkeypatch):
+@pytest.mark.parametrize("chase_referrals", [False, True])
+def test_authentication_uses_starttls_before_binding_and_closes_connection(
+    monkeypatch, chase_referrals
+):
     calls = []
     profile = DirectoryProfile(
         name="test", host="ldap.test", transport="starttls",
         authentication_mode="simple", bind_dn="cn=admin",
+        chase_referrals=chase_referrals,
     )
 
     class FakeConnection:
@@ -626,6 +711,7 @@ def test_authentication_uses_starttls_before_binding_and_closes_connection(monke
             assert options["user"] == "cn=admin"
             assert options["password"] == "secret"
             assert options["auto_bind"] is False
+            assert options["auto_referrals"] is chase_referrals
 
         def open(self):
             calls.append("open")
@@ -646,6 +732,66 @@ def test_authentication_uses_starttls_before_binding_and_closes_connection(monke
     service = LDAPService(profile, "secret")
     assert "authentication succeeded" in service.test_authentication()
     assert calls == ["open", "tls", "bind", "unbind"]
+
+
+@pytest.mark.parametrize(
+    ("tls_validation", "ca_certificate", "pinned_certificate", "expected_ca"),
+    [
+        ("verify", "", None, None),
+        ("custom_ca", "custom-ca.pem", None, "custom-ca.pem"),
+        ("allow_self_signed", "", "pinned.pem", "pinned.pem"),
+    ],
+)
+def test_tls_modes_keep_hostname_and_certificate_validation(
+    monkeypatch, tls_validation, ca_certificate, pinned_certificate, expected_ca
+):
+    captured = {}
+
+    def make_tls(**options):
+        captured["tls"] = options
+        return options
+
+    def make_server(host, **options):
+        captured["server"] = (host, options)
+        return object()
+
+    class FakeConnection:
+        closed = True
+
+        def __init__(self, _server, **options):
+            captured["connection"] = options
+
+        def open(self):
+            self.closed = False
+
+        def bind(self):
+            return True
+
+        def unbind(self):
+            self.closed = True
+
+    monkeypatch.setattr("datasifter.directory.service.Tls", make_tls)
+    monkeypatch.setattr("datasifter.directory.service.Server", make_server)
+    monkeypatch.setattr("datasifter.directory.service.Connection", FakeConnection)
+    profile = DirectoryProfile(
+        name="tls",
+        host="ldap.test",
+        transport="ldaps",
+        tls_validation=tls_validation,
+        ca_certificate=ca_certificate,
+    )
+    trust_store = SimpleNamespace(
+        pem_for_profile=lambda _profile: pinned_certificate
+    )
+    service = LDAPService(profile, None, trust_store=trust_store)
+
+    service.test_authentication()
+
+    assert captured["tls"]["validate"] == ssl.CERT_REQUIRED
+    assert captured["tls"]["valid_names"] == ["ldap.test"]
+    assert captured["tls"]["ca_certs_file"] == expected_ca
+    assert captured["server"][1]["use_ssl"] is True
+    assert captured["connection"]["auto_referrals"] is False
 
 
 def test_base_dn_discovery_queries_root_dse_and_prioritizes_default(monkeypatch):
@@ -708,6 +854,18 @@ def test_false_ldap_result_preserves_protocol_code(monkeypatch):
     with pytest.raises(LDAPResultError) as failure:
         service.discover_base_dns()
     assert failure.value.result_code == 50
+
+
+def test_result_error_preserves_raw_server_diagnostic():
+    diagnostic = "00002098: SecErr: DSID-00000000"
+    connection = SimpleNamespace(
+        result={"result": 123, "message": diagnostic, "description": "genericFailure"}
+    )
+
+    error = LDAPService._result_error(connection, "LDAP operation failed")
+
+    assert error.result_code == 123
+    assert error.diagnostic_message == diagnostic
 
 
 def test_ldap3_exception_preserves_protocol_code(monkeypatch):

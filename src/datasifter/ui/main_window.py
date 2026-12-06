@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import csv
+import json
 import logging
 import tempfile
 from collections.abc import Callable, Sequence
@@ -10,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from PyQt6.QtCore import (
     QAbstractItemModel,
@@ -50,6 +53,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QStyledItemDelegate,
@@ -74,24 +78,39 @@ from datasifter.config import (
     DirectoryProfile,
 )
 from datasifter.datalens import (
+    AccountState,
+    ChangeOperation,
     ClarificationPrompt,
     ClarifyIntent,
+    CreatePlan,
+    DeletePlan,
     DirectoryIntent,
     DirectoryResolver,
+    DryRunResult,
+    MovePlan,
     PreparedIntent,
     PreparedMutation,
     PreparedSearch,
     ProposedMutationIntent,
     SearchIntent,
     SearchResult,
+    SearchScope,
     SearchSpec,
+    UpdatePlan,
     create_adapter,
     detect_backend,
     prepare_intent,
 )
+from datasifter.datalens.adapters.active_directory import encode_ad_group_type
+from datasifter.datalens.dn import (
+    InvalidDnError,
+    is_same_or_descendant,
+    normalize_dn,
+)
 from datasifter.datalens.help import format_help_catalog, get_help_catalog
 from datasifter.datalens.models import is_sensitive
 from datasifter.datalens.service import AuditLogError, DataLensMutationService, LocalAuditLog
+from datasifter.directory.audit import DirectoryWriteAuditLog
 from datasifter.directory.filters import (
     FilterSyntaxError,
     filter_attribute_names,
@@ -108,6 +127,7 @@ from datasifter.security.certificates import (
     certificate_details,
 )
 from datasifter.session_commands import (
+    COUNT_OBJECTS,
     COUNT_PEOPLE,
     CURRENT_TARGET,
     DISCONNECT,
@@ -121,12 +141,69 @@ from datasifter.session_commands import (
 )
 from datasifter.ui.about_dialog import AboutDialog
 from datasifter.ui.data_lens_tab import DataLensTab
+from datasifter.ui.help_guide import HelpGuideDialog
 from datasifter.ui.settings_dialog import SettingsDialog
 
 logger = logging.getLogger("datasifter.protocol")
 
 # Tree item role: whether cached attributes were read with operational attributes ("+").
 _CACHED_OPERATIONAL_ROLE = Qt.ItemDataRole.UserRole + 6
+
+
+_SEARCH_SCOPE_LABELS = {
+    SearchScope.BASE: "base - target object only",
+    SearchScope.LEVEL: "one - immediate children",
+    SearchScope.SUBTREE: "sub - full subtree",
+}
+_SEARCH_SCOPE_HELP = (
+    "LDAP search scopes:\n\n"
+    "base - Search only the starting object. Example: inspect the exact entry "
+    "cn=Ada,ou=People,dc=example,dc=com.\n\n"
+    "one - Search only immediate children of the starting object, not the starting "
+    "object itself. Example: list entries directly under ou=People,dc=example,dc=com.\n\n"
+    "sub - Search the starting object and all descendants. Example: find entries "
+    "anywhere under ou=People,dc=example,dc=com."
+)
+
+
+class SearchScopeControl(QWidget):
+    def __init__(
+        self, scope: SearchScope = SearchScope.SUBTREE, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.scope_selector = QComboBox()
+        self.scope_selector.setAccessibleName("LDAP search scope")
+        for value, label in _SEARCH_SCOPE_LABELS.items():
+            self.scope_selector.addItem(label, value.value)
+        self.scope_selector.setCurrentIndex(
+            self.scope_selector.findData(SearchScope(scope).value)
+        )
+        self.explain_button = QPushButton("Explain Scopes")
+        self.explain_button.setAccessibleName("Explain LDAP search scopes")
+        self.explain_button.setToolTip("Explain base, one, and sub search scopes.")
+        self.explain_button.clicked.connect(self._show_scope_help)
+        layout.addWidget(self.scope_selector, 1)
+        layout.addWidget(self.explain_button)
+
+    def selected_scope(self) -> SearchScope:
+        return SearchScope(self.scope_selector.currentData())
+
+    def _show_scope_help(self) -> None:
+        QMessageBox.information(self, "LDAP Search Scopes", _SEARCH_SCOPE_HELP)
+
+
+def _validated_search_base(profile_base_dn: str, requested_base_dn: str | None = None) -> str:
+    profile_base = normalize_dn(profile_base_dn)
+    search_base = normalize_dn(
+        profile_base if requested_base_dn is None else requested_base_dn
+    )
+    if not is_same_or_descendant(search_base, profile_base):
+        raise InvalidDnError(
+            "The search base must be the configured profile Base DN or one of its descendants."
+        )
+    return search_base
 
 
 @dataclass(frozen=True)
@@ -158,6 +235,7 @@ _OPERATIONAL_ATTRIBUTES = frozenset(
         "nsuniqueid",
         "objectguid",
         "objectsid",
+        "lastlogontimestamp",
         "whencreated",
         "whenchanged",
         "usncreated",
@@ -165,11 +243,82 @@ _OPERATIONAL_ATTRIBUTES = frozenset(
     }
 )
 _OPERATIONAL_PREFIXES = ("ds-entry-",)
+_SYSTEM_READ_ONLY_ATTRIBUTES = frozenset(
+    {"objectguid", "objectsid", "distinguishedname"}
+)
+_MASKED_BINARY_ATTRIBUTES = frozenset({"thumbnailphoto", "usercertificate"})
+
+
+def _attribute_name_key(name: str) -> str:
+    return name.split(";", 1)[0].casefold()
+
+
+def _format_binary_value(name: str, value: bytes) -> str:
+    attribute = _attribute_name_key(name)
+    if attribute == "objectguid" and len(value) == 16:
+        return str(UUID(bytes_le=value))
+    if attribute == "objectsid" and len(value) >= 8:
+        revision, sub_authority_count = value[0], value[1]
+        if (
+            revision == 1
+            and sub_authority_count <= 15
+            and len(value) == 8 + sub_authority_count * 4
+        ):
+            authority = int.from_bytes(value[2:8], "big")
+            sub_authorities = [
+                int.from_bytes(value[offset:offset + 4], "little")
+                for offset in range(8, len(value), 4)
+            ]
+            suffix = "".join(f"-{part}" for part in sub_authorities)
+            return f"S-{revision}-{authority}{suffix}"
+    size = "1 byte" if len(value) == 1 else f"{len(value)} bytes"
+    return f"<binary value hidden: {size}>"
+
+
+def _render_attribute_value(name: str, value: Any) -> tuple[str, bool]:
+    attribute = _attribute_name_key(name)
+    if attribute in _MASKED_BINARY_ATTRIBUTES and not isinstance(
+        value, (bytes, bytearray, memoryview)
+    ):
+        return "<binary value hidden>", True
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _format_binary_value(name, bytes(value)), True
+    rendered = str(value)
+    return rendered, "\n" in rendered or "\r" in rendered
+
+
+def _write_text_atomically(destination: Path, write_content: Callable[[Any], None]) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            newline="",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            write_content(output)
+        temporary_path.replace(destination)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _is_operational_attribute(name: str) -> bool:
-    folded = name.casefold()
+    folded = _attribute_name_key(name)
     return folded in _OPERATIONAL_ATTRIBUTES or folded.startswith(_OPERATIONAL_PREFIXES)
+
+
+def _read_only_attribute_tooltip(name: str) -> str:
+    if _attribute_name_key(name) in _SYSTEM_READ_ONLY_ATTRIBUTES:
+        return "System attribute (read-only)"
+    if _is_operational_attribute(name):
+        return "Operational attribute (read-only)"
+    return ""
 
 
 def confirm_certificate_trust(
@@ -221,6 +370,80 @@ class QtLogHandler(logging.Handler):
         self.emitter.message.emit(self.format(record))
 
 
+def _format_mutation_value(value: bool | int | str | bytes) -> str:
+    if isinstance(value, bytes):
+        return "base64:" + base64.b64encode(value).decode("ascii")
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _format_mutation_preview(preview: DryRunResult) -> str:
+    plan = preview.plan.redacted()
+    if isinstance(plan, CreatePlan):
+        operation = "Add"
+    elif isinstance(plan, UpdatePlan):
+        operation = "Modify"
+    elif isinstance(plan, MovePlan):
+        operation = "Modify DN"
+    elif isinstance(plan, DeletePlan):
+        operation = "Delete"
+    else:
+        raise TypeError(f"Unsupported mutation plan: {type(plan).__name__}")
+
+    lines = [
+        f"LDAP operation: {operation}",
+        f"Target DN: {plan.dn}",
+        "",
+    ]
+    if isinstance(plan, CreatePlan):
+        lines.append("Attributes to add:")
+        lines.extend(
+            f"  {attribute}: {', '.join(_format_mutation_value(value) for value in values)}"
+            for attribute, values in sorted(
+                plan.attributes.items(), key=lambda item: item[0].casefold()
+            )
+        )
+    elif isinstance(plan, UpdatePlan):
+        lines.append("Attribute changes:")
+        for change in plan.changes:
+            if change.operation is ChangeOperation.ADD:
+                action = "Add value(s)"
+            elif change.operation is ChangeOperation.DELETE and change.values:
+                action = "Remove specific value(s)"
+            elif change.operation is ChangeOperation.DELETE:
+                action = "Remove all values"
+            else:
+                action = "Replace all values"
+            payload = (
+                ", ".join(_format_mutation_value(value) for value in change.values)
+                if change.values
+                else "all values (remove attribute)"
+            )
+            lines.append(f"  {change.attribute}: {action} -> {payload}")
+    elif isinstance(plan, MovePlan):
+        lines.extend(
+            (
+                f"New RDN: {plan.new_rdn or '(unchanged)'}",
+                f"New parent DN: {plan.new_superior or '(unchanged)'}",
+                f"Delete old RDN value: {'yes' if plan.delete_old_rdn else 'no'}",
+            )
+        )
+        if preview.resulting_dn is not None:
+            lines.append(f"Resulting DN: {preview.resulting_dn}")
+    elif isinstance(plan, DeletePlan):
+        lines.append(f"Recursive: {'yes' if plan.recursive else 'no'}")
+        if preview.affected_dns:
+            lines.append("Affected DNs:")
+            lines.extend(f"  - {dn}" for dn in preview.affected_dns)
+
+    lines.extend(("", f"Dry-run summary: {preview.summary}"))
+    if preview.issues:
+        lines.append("Preview findings:")
+        lines.extend(
+            f"  {issue.severity.value.upper()}: {issue.message}" for issue in preview.issues
+        )
+    return "\n".join(lines)
+
+
 class LDAPFilterHighlighter(QSyntaxHighlighter):
     def __init__(self, document: Any) -> None:
         super().__init__(document)
@@ -258,7 +481,7 @@ class ProfileDialog(QDialog):
         self._profile_id = profile.profile_id if profile else str(uuid4())
         self._test_worker: DirectoryWorker | None = None
         self.trusted_certificate: bytes | None = None
-        self._trusted_endpoint: tuple[str, int, str, str] | None = None
+        self._trusted_endpoint: tuple[str, int, str, str, str] | None = None
         self.setWindowTitle("Edit directory profile" if profile else "Add directory profile")
         self.setMinimumWidth(640)
         layout = QFormLayout(self)
@@ -292,7 +515,11 @@ class ProfileDialog(QDialog):
         self.client_key = QLineEdit()
         self.client_key_passphrase = QLineEdit()
         self.client_key_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
-        self.read_only = QCheckBox("Block all directory changes")
+        self.read_only = QCheckBox("Read-Only Mode (block all directory changes)")
+        self.read_only.setToolTip(
+            "The LDAP service blocks create, modify, delete, password, and move operations "
+            "for this profile."
+        )
         self.test_network_button = QPushButton("Test connection")
         self.test_authentication_button = QPushButton("Test authentication")
         self.cancel_test_button = QPushButton("Cancel check")
@@ -323,10 +550,29 @@ class ProfileDialog(QDialog):
         layout.addRow(password_options)
         layout.addRow(self.test_authentication_button)
         layout.addRow("Base DN", self.base_dn)
-        layout.addRow("Custom CA certificate", self.ca_certificate)
+        self.tls_validation = QComboBox()
+        self.tls_validation.addItem("Verify SSL Certificate (Default)", "verify")
+        self.tls_validation.addItem("Custom CA Cert Path", "custom_ca")
+        self.tls_validation.addItem(
+            "Allow Self-Signed / Ignore Cert Errors (with warning)",
+            "allow_self_signed",
+        )
+        layout.addRow("SSL/TLS certificate validation", self.tls_validation)
+        layout.addRow("Custom CA certificate path", self.ca_certificate)
+        self.tls_warning = QLabel(
+            "Warning: untrusted certificate chains are allowed only after you verify and "
+            "accept the server fingerprint. Hostname and certificate validity checks remain on."
+        )
+        self.tls_warning.setWordWrap(True)
+        layout.addRow(self.tls_warning)
         layout.addRow("Client certificate", self.client_certificate)
         layout.addRow("Client private key", self.client_key)
         layout.addRow("Client key passphrase (stored in OS keyring)", self.client_key_passphrase)
+        self.chase_referrals = QCheckBox("Chase LDAP referrals")
+        self.chase_referrals.setToolTip(
+            "Off by default. Following referrals can extend a search to other directory servers."
+        )
+        layout.addRow(self.chase_referrals)
         layout.addRow(self.read_only)
         self.test_status = QLabel("Test the entered settings before saving (optional).")
         self.test_status.setWordWrap(True)
@@ -372,10 +618,18 @@ class ProfileDialog(QDialog):
                 "bind_dn", "ca_certificate", "client_certificate", "client_key"
             ):
                 getattr(self, field_name).setText(getattr(profile, field_name))
+            self.tls_validation.setCurrentIndex(
+                self.tls_validation.findData(profile.tls_validation)
+            )
+            self.chase_referrals.setChecked(profile.chase_referrals)
             self.read_only.setChecked(profile.read_only)
             self.base_dn.setEditText(profile.base_dn)
         self.authentication_mode.currentIndexChanged.connect(self._update_authentication_fields)
+        self.tls_validation.currentIndexChanged.connect(self._update_tls_validation_fields)
+        self.tls_validation.currentIndexChanged.connect(self._settings_changed)
+        self.chase_referrals.toggled.connect(self._settings_changed)
         self._update_authentication_fields()
+        self._update_tls_validation_fields()
         for field in self.findChildren(QLineEdit):
             if field is not self.base_dn.lineEdit():
                 field.textChanged.connect(self._settings_changed)
@@ -389,13 +643,18 @@ class ProfileDialog(QDialog):
             self.base_dn.clear()
             self.base_dn.setEditText(selected_dn)
         endpoint = (self.host.text().strip(), self.port.text(), self.transport.currentData(),
-                    self.ca_certificate.text().strip())
+                    str(self.tls_validation.currentData()), self.ca_certificate.text().strip())
         if self._trusted_endpoint and endpoint != (
             self._trusted_endpoint[0], str(self._trusted_endpoint[1]),
-            self._trusted_endpoint[2], self._trusted_endpoint[3],
+            self._trusted_endpoint[2], self._trusted_endpoint[3], self._trusted_endpoint[4],
         ):
             self.trusted_certificate = None
             self._trusted_endpoint = None
+
+    def _update_tls_validation_fields(self, _index: int = -1) -> None:
+        validation = self.tls_validation.currentData()
+        self.ca_certificate.setEnabled(validation == "custom_ca")
+        self.tls_warning.setVisible(validation == "allow_self_signed")
 
     def _update_authentication_fields(self) -> None:
         simple = self.authentication_mode.currentData() == "simple"
@@ -445,7 +704,13 @@ class ProfileDialog(QDialog):
             authentication_mode=str(self.authentication_mode.currentData()),
             bind_dn=self.bind_dn.text().strip(),
             base_dn=self.base_dn.currentText().strip(),
-            ca_certificate=self.ca_certificate.text().strip(),
+            ca_certificate=(
+                self.ca_certificate.text().strip()
+                if self.tls_validation.currentData() == "custom_ca"
+                else ""
+            ),
+            tls_validation=str(self.tls_validation.currentData()),
+            chase_referrals=self.chase_referrals.isChecked(),
             client_certificate=self.client_certificate.text().strip(),
             client_key=self.client_key.text().strip(),
             read_only=self.read_only.isChecked(),
@@ -457,6 +722,7 @@ class ProfileDialog(QDialog):
                 profile.host == original.host
                 and profile.port == original.port
                 and profile.transport == original.transport
+                and profile.tls_validation == original.tls_validation
                 and profile.ca_certificate == original.ca_certificate
             )
             profile.tofu_fingerprint = original.tofu_fingerprint if same_endpoint else ""
@@ -467,8 +733,14 @@ class ProfileDialog(QDialog):
         return profile
 
     @staticmethod
-    def _endpoint(profile: DirectoryProfile) -> tuple[str, int, str, str]:
-        return profile.host, profile.port, profile.transport, profile.ca_certificate
+    def _endpoint(profile: DirectoryProfile) -> tuple[str, int, str, str, str]:
+        return (
+            profile.host,
+            profile.port,
+            profile.transport,
+            profile.tls_validation,
+            profile.ca_certificate,
+        )
 
     def _test_settings(self, authentication: bool) -> None:
         if self._test_worker is not None:
@@ -494,7 +766,14 @@ class ProfileDialog(QDialog):
                 return {
                     "message": LDAPService(profile, None).test_network(cancelled)
                 }
-            if profile.transport != "plain" and not profile.ca_certificate:
+            if (
+                profile.transport != "plain"
+                and not profile.ca_certificate
+                and (
+                    profile.tls_validation == "allow_self_signed"
+                    or bool(profile.tofu_fingerprint)
+                )
+            ):
                 certificate = LDAPService.inspect_server_certificate(
                     profile,
                     passphrase,
@@ -532,6 +811,8 @@ class ProfileDialog(QDialog):
         self.save_password.setEnabled(False)
         self.transport.setEnabled(False)
         self.authentication_mode.setEnabled(False)
+        self.tls_validation.setEnabled(False)
+        self.chase_referrals.setEnabled(False)
         self.base_dn.setEnabled(False)
         self.test_network_button.setEnabled(False)
         self.test_authentication_button.setEnabled(False)
@@ -552,7 +833,8 @@ class ProfileDialog(QDialog):
                 self.trusted_certificate = certificate
                 self._trusted_endpoint = self._endpoint(profile)
                 self.test_status.setText(
-                    "Certificate accepted for this draft. Click Test authentication again to bind."
+                    "Certificate accepted for this draft. Click "
+                    f"{self.test_authentication_button.text()} again to bind."
                 )
             except CertificateTrustError as error:
                 self._test_failed(str(error))
@@ -587,8 +869,11 @@ class ProfileDialog(QDialog):
             field.setEnabled(True)
         self.transport.setEnabled(True)
         self.authentication_mode.setEnabled(True)
+        self.tls_validation.setEnabled(True)
+        self.chase_referrals.setEnabled(True)
         self.base_dn.setEnabled(True)
         self._update_authentication_fields()
+        self._update_tls_validation_fields()
         self.test_network_button.setEnabled(True)
         self.test_authentication_button.setEnabled(True)
         self.cancel_test_button.setEnabled(False)
@@ -638,8 +923,9 @@ class ProfileWizard(ProfileDialog):
                 self.authentication_mode, self.bind_dn, self.password, self.password_options,
             ),
             (
-                self.test_network_button, self.ca_certificate, self.client_certificate,
-                self.client_key, self.client_key_passphrase, self.test_authentication_button,
+                self.test_network_button, self.tls_validation, self.ca_certificate,
+                self.tls_warning, self.client_certificate, self.client_key,
+                self.client_key_passphrase, self.chase_referrals,
             ),
             (self.base_dn, self.read_only),
         )
@@ -668,6 +954,11 @@ class ProfileWizard(ProfileDialog):
         self.step_label = QLabel()
         form.insertRow(0, self.step_label)
         form.insertRow(1, self.pages)
+        form.takeRow(self.test_authentication_button)
+        self.test_connection_button = self.test_authentication_button
+        self.test_connection_button.setText("Test Connection")
+        self.test_network_button.setText("Test network reachability")
+        form.insertRow(form.rowCount() - 1, self.test_connection_button)
         self.back_button = self.buttons.addButton("Back", QDialogButtonBox.ButtonRole.ActionRole)
         self.next_button = self.buttons.addButton("Next", QDialogButtonBox.ButtonRole.ActionRole)
         self.back_button.clicked.connect(lambda: self._show_step(self.pages.currentIndex() - 1))
@@ -703,15 +994,60 @@ class ProfileWizard(ProfileDialog):
         self._show_step(self.pages.currentIndex())
 
 
-class CommandReviewDialog(QDialog):
+class DirectoryCountDialog(QDialog):
     def __init__(
-        self, command: str, parent: QWidget | None = None, summary: str = ""
+        self,
+        locations: Sequence[tuple[str, str]],
+        title: str,
+        parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Review Data Lens search")
-        self.resize(560, 220)
+        self.setWindowTitle(title)
+        self.resize(540, 230)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Choose where to start and how far to search."))
+        self.location_selector = QComboBox()
+        self.location_selector.setAccessibleName("Directory count starting location")
+        for label, base_dn in locations:
+            self.location_selector.addItem(label, base_dn)
+        self.scope_control = SearchScopeControl(SearchScope.SUBTREE, self)
+        form = QFormLayout()
+        form.addRow("Starting location:", self.location_selector)
+        form.addRow("Scope:", self.scope_control)
+        layout.addLayout(form)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Count")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+    def selected_base_dn(self) -> str:
+        return str(self.location_selector.currentData())
+
+    def selected_scope(self) -> SearchScope:
+        return self.scope_control.selected_scope()
+
+
+class CommandReviewDialog(QDialog):
+    def __init__(
+        self,
+        command: str,
+        parent: QWidget | None = None,
+        summary: str = "",
+        *,
+        profile_base_dn: str | None = None,
+        base_dn: str | None = None,
+        scope: SearchScope = SearchScope.SUBTREE,
+        allow_filter_edit: bool = True,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Review LDAP search")
+        self.resize(640, 380 if profile_base_dn is not None else 300)
         layout = QVBoxLayout(self)
         self.command = QLineEdit(command)
+        self.command.setReadOnly(not allow_filter_edit)
         self.summary = QLabel(summary)
         self.summary.setWordWrap(True)
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -721,29 +1057,67 @@ class CommandReviewDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addWidget(self.execute_button)
         buttons.addWidget(self.cancel_button)
-        layout.addWidget(QLabel("Review and edit the validated LDAP search before execution:"))
+        layout.addWidget(
+            QLabel("Review the LDAP filter and confirm or edit the search base before execution:")
+        )
         if summary:
             layout.addWidget(self.summary)
         layout.addWidget(self.command)
+        self.scope_control = SearchScopeControl(scope, self)
+        scope_form = QFormLayout()
+        scope_form.addRow("Search scope:", self.scope_control)
+        layout.addLayout(scope_form)
+        self.profile_base_dn = profile_base_dn
+        self.base_dn_edit: QLineEdit | None = None
+        if profile_base_dn is not None:
+            default_base_dn = profile_base_dn if base_dn is None else base_dn
+            layout.addWidget(QLabel("Search base DN (profile Base DN is the default):"))
+            self.base_dn_edit = QLineEdit(default_base_dn)
+            self.base_dn_edit.setToolTip(
+                "The search base must be the configured profile Base DN or one of its descendants."
+            )
+            layout.addWidget(self.base_dn_edit)
         layout.addWidget(self.validation)
         layout.addLayout(buttons)
         self.execute_button.clicked.connect(self.accept)
         self.cancel_button.clicked.connect(self.reject)
         self.command.textChanged.connect(self._validate)
+        if self.base_dn_edit is not None:
+            self.base_dn_edit.textChanged.connect(lambda _text: self._validate(self.command.text()))
         self._validate(command)
 
     def _validate(self, command: str) -> None:
+        errors = []
         try:
             validate_filter(command)
         except FilterSyntaxError as error:
-            self.validation.setText(str(error))
+            errors.append(f"Filter: {error}")
+        if self.base_dn_edit is not None and self.profile_base_dn is not None:
+            try:
+                _validated_search_base(self.profile_base_dn, self.base_dn_edit.text())
+            except InvalidDnError as error:
+                errors.append(f"Search base: {error}")
+        if errors:
+            self.validation.setText("\n".join(errors))
             self.execute_button.setEnabled(False)
-        else:
-            self.validation.setText("Filter syntax is valid.")
-            self.execute_button.setEnabled(True)
+            return
+        self.validation.setText(
+            "Filter syntax and search base are valid."
+            if self.base_dn_edit is not None
+            else "Filter syntax is valid."
+        )
+        self.execute_button.setEnabled(True)
 
     def reviewed_command(self) -> str:
         return self.command.text().strip()
+
+    def reviewed_base_dn(self) -> str | None:
+        if self.base_dn_edit is None or self.profile_base_dn is None:
+            return None
+        return _validated_search_base(self.profile_base_dn, self.base_dn_edit.text())
+
+    def reviewed_scope(self) -> SearchScope:
+        return self.scope_control.selected_scope()
 
 
 class SuggestedQueryDialog(QDialog):
@@ -792,7 +1166,12 @@ class MutationReviewDialog(QDialog):
         self.setWindowTitle("Confirm Data Lens change")
         self.resize(700, 500)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Review the complete proposed change before applying it:"))
+        layout.addWidget(
+            QLabel(
+                "Review the exact LDAP operation, target DN, and payload. "
+                "No directory changes have been applied."
+            )
+        )
         details = QPlainTextEdit(preview)
         details.setReadOnly(True)
         layout.addWidget(details)
@@ -905,7 +1284,10 @@ class MainWindow(QMainWindow):
         self._schema_names: dict[str, tuple[list[str], list[str]]] = {}
         self._known_object_classes: list[str] = []
         self._known_attributes: list[str] = []
+        self._search_results_active = False
+        self._search_results_more_available = False
         self._session_require_confirmation: bool | None = None
+        self._session_require_delete_confirmation: bool | None = None
         self._settings_dialog: SettingsDialog | None = None
         self._schema_options: dict[str, Any] = {}
         self.log_handler = QtLogHandler()
@@ -924,6 +1306,7 @@ class MainWindow(QMainWindow):
         toolbar_layout = QHBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(0, 0, 0, 0)
         self.profiles = QComboBox()
+        self.profiles.currentIndexChanged.connect(self._update_profile_selector_tooltip)
         self.list_profiles_button = QPushButton("List profiles")
         self.add_profile_button = QPushButton("Add profile")
         self.edit_profile_button = QPushButton("Edit profile")
@@ -1011,12 +1394,14 @@ class MainWindow(QMainWindow):
         self.delete_entry_button = QPushButton("Delete entry")
         self.move_entry_button = QPushButton("Rename / move")
         self.password_button = QPushButton("Change password")
+        self.account_button = QPushButton("Account state")
         self.add_entry_button.clicked.connect(self._add_entry)
         self.add_attribute_button.clicked.connect(self._add_attribute)
         self.save_entry_button.clicked.connect(self._save_entry_changes)
         self.delete_entry_button.clicked.connect(self._delete_entry)
         self.move_entry_button.clicked.connect(self._move_entry)
         self.password_button.clicked.connect(self._change_password)
+        self.account_button.clicked.connect(self._show_account_actions)
         self._set_mutations_enabled(False)
 
         self.filter_edit = QPlainTextEdit(_DEFAULT_LDAP_FILTER)
@@ -1062,6 +1447,15 @@ class MainWindow(QMainWindow):
         self.ai_explanation.setMaximumHeight(140)
         self.ai_explanation.setVisible(False)
         self.show_ai_explanation.toggled.connect(self.ai_explanation.setVisible)
+        self.directory_status_label = QLabel("Directory: not connected")
+        self.directory_status_label.setWordWrap(True)
+        self.directory_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.directory_status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.directory_status_bar_label = QLabel("Directory: not connected")
         self.model_status_label = QLabel()
         self.model_status = QLabel()
         self.model_status.setWordWrap(True)
@@ -1078,7 +1472,6 @@ class MainWindow(QMainWindow):
 
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
-        left_layout.addWidget(toolbar)
         left_layout.addWidget(self.progress)
         left_layout.addWidget(self.warning_banner)
         left_layout.addWidget(self.transport_warning)
@@ -1102,6 +1495,7 @@ class MainWindow(QMainWindow):
             self.delete_entry_button,
             self.move_entry_button,
             self.password_button,
+            self.account_button,
         ):
             mutation_row.addWidget(button)
         right_layout.addLayout(mutation_row)
@@ -1112,6 +1506,12 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
+        workbench = QWidget()
+        workbench_layout = QVBoxLayout(workbench)
+        workbench_layout.setContentsMargins(0, 0, 0, 0)
+        workbench_layout.addWidget(toolbar)
+        workbench_layout.addWidget(self.directory_status_label)
+        workbench_layout.addWidget(splitter, 1)
         self.log_output = QPlainTextEdit()
         self.log_output.setReadOnly(True)
         schema_panel = QWidget()
@@ -1160,7 +1560,7 @@ class MainWindow(QMainWindow):
         prompts_layout.addLayout(prompts_toolbar)
         prompts_layout.addWidget(self.ai_prompt_log)
         tabs = QTabWidget()
-        tabs.addTab(splitter, "Directory Workbench")
+        tabs.addTab(workbench, "Directory Workbench")
         tabs.addTab(schema_panel, "Schema inspector")
         tabs.addTab(self.log_output, "Protocol log")
         self.data_lens_tab = DataLensTab(parent=self)
@@ -1169,9 +1569,11 @@ class MainWindow(QMainWindow):
         self.tabs = tabs
         self.setCentralWidget(tabs)
         self.statusBar().showMessage("No directory connected")
+        self.statusBar().addPermanentWidget(self.directory_status_bar_label)
         self.statusBar().addPermanentWidget(self.model_status_label)
         self.version_label = QLabel(f"Version {__version__}")
         self.statusBar().addPermanentWidget(self.version_label)
+        self._update_directory_status_bar()
         self._update_model_status_bar()
 
         directory_menu = self.menuBar().addMenu("Directory")
@@ -1181,9 +1583,23 @@ class MainWindow(QMainWindow):
         self.export_ldif_action = directory_menu.addAction(
             "Export selected entry as LDIF...", self._export_selected_ldif
         )
+        export_results_menu = directory_menu.addMenu("Export search results")
+        self.export_search_results_actions = {}
+        for format_name, label in (
+            ("csv", "CSV..."),
+            ("json", "JSON..."),
+            ("ldif", "LDIF..."),
+        ):
+            self.export_search_results_actions[format_name] = export_results_menu.addAction(
+                label,
+                lambda selected_format=format_name: self._export_search_results(
+                    selected_format
+                ),
+            )
         settings_menu = self.menuBar().addMenu("Settings")
         settings_menu.addAction("Application settings...", self._open_settings)
         help_menu = self.menuBar().addMenu("Help")
+        help_menu.addAction("Help Guide...", self._open_help_guide)
         help_menu.addAction("Data Lens help...", self._open_data_lens_help)
         help_menu.addAction("About DataSifter...", self._open_about)
         lens_menu = settings_menu.addMenu("Data Lens")
@@ -1270,6 +1686,7 @@ class MainWindow(QMainWindow):
             require_delete_confirmation=dialog.delete_confirmation.isChecked(),
             require_rename_confirmation=dialog.rename_confirmation.isChecked(),
             highlight_search_attributes=dialog.highlight_search.isChecked(),
+            profile_save_connection=dialog.profile_save_connection.currentData(),
         )
         self.configuration.preferences = preferences
         try:
@@ -1278,6 +1695,14 @@ class MainWindow(QMainWindow):
             self.configuration.preferences = previous
             QMessageBox.critical(dialog, "Settings not saved", str(error))
             return
+        if dialog.confirmation_prompts_reset_requested:
+            self._session_require_confirmation = None
+            self._session_require_delete_confirmation = None
+        elif (
+            not previous.require_delete_confirmation
+            and preferences.require_delete_confirmation
+        ):
+            self._session_require_delete_confirmation = None
         for action, value in (
             (self.ai_confirmation_action, preferences.require_ai_confirmation),
             (self.highlight_search_action, preferences.highlight_search_attributes),
@@ -1313,7 +1738,7 @@ class MainWindow(QMainWindow):
                 reason = "Enable Data Lens in Application settings."
             elif self._workers and session_command.action != DISCONNECT:
                 reason = "Wait for active operations to finish."
-            elif session_command.action in (COUNT_PEOPLE, MONITOR) and (
+            elif session_command.action in (COUNT_PEOPLE, COUNT_OBJECTS, MONITOR) and (
                 self._active_profile is None or self._connecting
             ):
                 reason = "Connect to a directory first."
@@ -1398,6 +1823,10 @@ class MainWindow(QMainWindow):
         self.export_ldif_action.setEnabled(
             connected and self._selected_dn is not None and not self._workers
         )
+        for action in self.export_search_results_actions.values():
+            action.setEnabled(
+                connected and self._search_results_active and not self._workers
+            )
 
     def _import_ldif(self) -> None:
         profile = self._active_profile
@@ -1534,6 +1963,11 @@ class MainWindow(QMainWindow):
         distinguished_name = self._selected_dn
         if profile is None or not distinguished_name or self._workers:
             return
+        try:
+            _validated_search_base(profile.base_dn, distinguished_name)
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid directory location", str(error))
+            return
         if self._has_unsaved_changes():
             QMessageBox.information(
                 self,
@@ -1594,6 +2028,202 @@ class MainWindow(QMainWindow):
             lambda message: QMessageBox.critical(self, "LDIF export failed", message),
         )
 
+    def _loaded_search_results(self) -> list[dict[str, Any]]:
+        if not self._search_results_active:
+            return []
+        root = self.tree.topLevelItem(0)
+        if root is None:
+            return []
+        entries = []
+        for index in range(root.childCount()):
+            item = root.child(index)
+            if item.data(0, Qt.ItemDataRole.UserRole + 4):
+                continue
+            distinguished_name = item.data(0, Qt.ItemDataRole.UserRole)
+            if not distinguished_name:
+                continue
+            attributes = item.data(0, Qt.ItemDataRole.UserRole + 1)
+            if not isinstance(attributes, dict):
+                raise TypeError(
+                    f"Fetched attributes are unavailable for search result {distinguished_name}."
+                )
+            entries.append(
+                {
+                    "dn": str(distinguished_name),
+                    "attributes": attributes,
+                }
+            )
+        return entries
+
+    def _export_search_results(self, format_name: str) -> None:
+        if format_name not in {"csv", "json", "ldif"}:
+            QMessageBox.warning(
+                self,
+                "Unsupported export format",
+                f"Search-result export does not support {format_name!r}.",
+            )
+            return
+        profile = self._active_profile
+        if (
+            profile is None
+            or not self._search_results_active
+            or self._workers
+        ):
+            return
+        if self._has_unsaved_changes():
+            QMessageBox.information(
+                self,
+                "Save attribute changes first",
+                "Save or discard the selected entry's pending changes before exporting "
+                "search results.",
+            )
+            return
+        try:
+            entries = self._loaded_search_results()
+        except TypeError as error:
+            QMessageBox.critical(self, "Search-result export failed", str(error))
+            return
+        if not entries:
+            QMessageBox.information(
+                self,
+                "No search results to export",
+                "There are no currently loaded search-result entries to export.",
+            )
+            return
+        try:
+            for entry in entries:
+                _validated_search_base(profile.base_dn, entry["dn"])
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid directory location", str(error))
+            return
+        if QMessageBox.question(
+            self,
+            "Export search results",
+            f"Export {len(entries)} currently loaded search-result entries as "
+            f"{format_name.upper()}? The file may contain sensitive directory data; "
+            "store and share it carefully."
+            + (
+                " The search has additional matching entries; only the currently loaded "
+                "entries are included."
+                if self._search_results_more_available
+                else ""
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        extension, file_filter = {
+            "csv": ("csv", "CSV files (*.csv);;All files (*)"),
+            "json": ("json", "JSON files (*.json);;All files (*)"),
+            "ldif": ("ldif", "LDIF files (*.ldif);;All files (*)"),
+        }[format_name]
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export search results as {format_name.upper()}",
+            f"search-results.{extension}",
+            file_filter,
+        )
+        if not path:
+            return
+        destination = Path(path)
+        if not destination.suffix:
+            destination = destination.with_suffix(f".{extension}")
+
+        try:
+            if format_name == "csv":
+                attribute_names = sorted(
+                    {
+                        str(name)
+                        for entry in entries
+                        for name in entry["attributes"]
+                    },
+                    key=str.casefold,
+                )
+
+                def write_csv(output: Any) -> None:
+                    writer = csv.writer(output)
+                    writer.writerow(["dn", *attribute_names])
+                    for entry in entries:
+                        attributes = entry["attributes"]
+                        row = [entry["dn"]]
+                        for name in attribute_names:
+                            values = attributes.get(name, [])
+                            normalized = (
+                                list(values)
+                                if isinstance(values, (list, tuple))
+                                else [values]
+                            )
+                            rendered = [
+                                _render_attribute_value(name, value)[0]
+                                for value in normalized
+                            ]
+                            row.append(json.dumps(rendered, ensure_ascii=False) if rendered else "")
+                        writer.writerow(row)
+                _write_text_atomically(destination, write_csv)
+            elif format_name == "json":
+                rendered_entries = []
+                for entry in entries:
+                    attributes = {
+                        str(name): [
+                            _render_attribute_value(str(name), value)[0]
+                            for value in (
+                                list(values)
+                                if isinstance(values, (list, tuple))
+                                else [values]
+                            )
+                        ]
+                        for name, values in entry["attributes"].items()
+                    }
+                    rendered_entries.append({"dn": entry["dn"], "attributes": attributes})
+
+                def write_json(output: Any) -> None:
+                    json.dump(rendered_entries, output, ensure_ascii=False, indent=2)
+                    output.write("\n")
+                _write_text_atomically(destination, write_json)
+            else:
+                records = []
+                for entry in entries:
+                    attributes = {}
+                    for name, values in entry["attributes"].items():
+                        raw_values = (
+                            list(values)
+                            if isinstance(values, (list, tuple))
+                            else [values]
+                        )
+                        encoded_values = []
+                        for value in raw_values:
+                            if isinstance(value, bytes):
+                                encoded_values.append(value)
+                            elif isinstance(value, (bytearray, memoryview)):
+                                encoded_values.append(bytes(value))
+                            elif (
+                                isinstance(value, UUID)
+                                and _attribute_name_key(str(name)) == "objectguid"
+                            ):
+                                encoded_values.append(value.bytes_le)
+                            else:
+                                encoded_values.append(str(value))
+                        attributes[str(name)] = encoded_values
+                    records.append(
+                        LDIFRecord(
+                            dn=entry["dn"],
+                            change_type="add",
+                            attributes=attributes,
+                        )
+                    )
+                write_ldif(destination, records)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(
+                self,
+                f"{format_name.upper()} export failed",
+                str(error),
+            )
+            return
+        self.statusBar().showMessage(
+            f"Exported {len(entries)} loaded search results to {destination}"
+        )
+
     def _log_lens_event(self, message: str) -> None:
         self.ai_prompt_log.appendPlainText(
             f"=== {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n{message}\n"
@@ -1603,6 +2233,7 @@ class MainWindow(QMainWindow):
         self.profiles.clear()
         for profile in self.configuration.profiles:
             self.profiles.addItem(profile.name, profile.profile_id)
+        self._refresh_profile_display_names()
         last_connected_index = self.profiles.findData(
             self.configuration.last_connected_profile_id
         )
@@ -1611,13 +2242,36 @@ class MainWindow(QMainWindow):
         self.list_profiles_button.setEnabled(bool(self.configuration.profiles))
         self.delete_profile_button.setEnabled(bool(self.configuration.profiles) and not self._workers)
 
+    def _refresh_profile_display_names(self) -> None:
+        profiles = {profile.profile_id: profile for profile in self.configuration.profiles}
+        for index in range(self.profiles.count()):
+            profile = profiles.get(self.profiles.itemData(index))
+            if profile is not None:
+                state = self._session_state(profile)
+                display_name = f"{profile.name} [{state}]" if state else profile.name
+                self.profiles.setItemText(index, display_name)
+                self.profiles.setItemData(index, display_name, Qt.ItemDataRole.ToolTipRole)
+        self._update_profile_selector_tooltip()
+
+    def _update_profile_selector_tooltip(self, index: int = -1) -> None:
+        if index < 0:
+            index = self.profiles.currentIndex()
+        tooltip = (
+            self.profiles.itemData(index, Qt.ItemDataRole.ToolTipRole)
+            if index >= 0
+            else ""
+        )
+        self.profiles.setToolTip(str(tooltip or ""))
+
     def _list_profiles(self) -> None:
         profiles = self.configuration.profiles
         if not profiles:
             return
-        QMessageBox.information(
-            self, "Saved profiles", "\n".join(describe_target(profile) for profile in profiles)
-        )
+        lines = []
+        for profile in profiles:
+            state = self._session_state(profile)
+            lines.append(describe_target(profile) + (f" [{state}]" if state else ""))
+        QMessageBox.information(self, "Saved profiles", "\n".join(lines))
 
     def _selected_profile(self) -> DirectoryProfile | None:
         profile_id = self.profiles.currentData()
@@ -1683,6 +2337,7 @@ class MainWindow(QMainWindow):
                 )
         self._refresh_profiles()
         self.profiles.setCurrentIndex(self.profiles.count() - 1)
+        self._after_profile_saved(profile)
 
     def _edit_profile(self) -> None:
         profile = self._selected_profile()
@@ -1758,6 +2413,7 @@ class MainWindow(QMainWindow):
             self.data_lens_tab.set_service(None)
             self._active_profile = None
             self._connecting = False
+            self._update_directory_status_bar()
             self._selected_dn = None
             self.tree.clear()
             self.attributes.setRowCount(0)
@@ -1770,6 +2426,48 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Profile updated. Connect again to browse the directory.")
         self._refresh_profiles()
         self.profiles.setCurrentIndex(self.profiles.findData(updated.profile_id))
+        self._after_profile_saved(updated)
+
+    def _after_profile_saved(self, profile: DirectoryProfile) -> None:
+        behavior = self.configuration.preferences.profile_save_connection
+        if behavior == "never":
+            return
+        if behavior == "ask":
+            prompt = QMessageBox(self)
+            prompt.setIcon(QMessageBox.Icon.Question)
+            prompt.setWindowTitle("Connect to profile")
+            prompt.setText("Connect to this profile now?")
+            prompt.setInformativeText(f"Profile {profile.name} was saved.")
+            prompt.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            prompt.setDefaultButton(QMessageBox.StandardButton.No)
+            remember_choice = QCheckBox("Remember my choice / Always do this")
+            prompt.setCheckBox(remember_choice)
+            answer = prompt.exec()
+            if answer not in (
+                QMessageBox.StandardButton.Yes,
+                QMessageBox.StandardButton.No,
+            ):
+                return
+            if remember_choice.isChecked():
+                previous = self.configuration.preferences.profile_save_connection
+                self.configuration.preferences.profile_save_connection = (
+                    "always" if answer == QMessageBox.StandardButton.Yes else "never"
+                )
+                try:
+                    self.store.save(self.configuration)
+                except ConfigurationError as error:
+                    self.configuration.preferences.profile_save_connection = previous
+                    QMessageBox.critical(
+                        self,
+                        "Preference not saved",
+                        f"The profile was saved, but the connection preference could not "
+                        f"be saved: {error}",
+                    )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._connect_profile(profile)
 
     def _delete_profile(self) -> None:
         profile = self._selected_profile()
@@ -1921,6 +2619,7 @@ class MainWindow(QMainWindow):
             self._session_passwords[profile.profile_id] = password
         self._active_profile = profile
         self._connecting = True
+        self._update_directory_status_bar()
         self.disconnect_button.setEnabled(True)
         self.data_lens_tab.set_service(None)
         self._set_mutations_enabled(False)
@@ -1942,7 +2641,14 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Connecting to {profile.host}...")
 
         def operation(cancelled: Event, progress: Callable[[int, str], None]) -> Any:
-            if profile.transport != "plain" and not profile.ca_certificate:
+            if (
+                profile.transport != "plain"
+                and not profile.ca_certificate
+                and (
+                    profile.tls_validation == "allow_self_signed"
+                    or bool(profile.tofu_fingerprint)
+                )
+            ):
                 certificate = LDAPService.inspect_server_certificate(
                     profile,
                     self.vault.get_client_key_passphrase(profile),
@@ -2028,6 +2734,7 @@ class MainWindow(QMainWindow):
             return
         self.data_lens_tab.set_service(service)
         self._connecting = False
+        self._update_directory_status_bar()
         self._refresh_lens_controls()
         self._set_mutations_enabled(
             self._active_profile is not None and not self._active_profile.read_only
@@ -2167,7 +2874,41 @@ class MainWindow(QMainWindow):
         ):
             self.filter_edit.setPlainText(_DEFAULT_LDAP_FILTER)
 
-    def _run_directory_search(self, profile: DirectoryProfile, expression: str) -> bool:
+    def _run_directory_search(
+        self,
+        profile: DirectoryProfile,
+        expression: str,
+        *,
+        allow_filter_edit: bool = False,
+    ) -> bool:
+        if not profile.base_dn:
+            QMessageBox.information(
+                self, "Base DN required", "Set a Base DN in the active profile before searching."
+            )
+            return False
+        dialog = CommandReviewDialog(
+            expression,
+            self,
+            "Confirm the profile starting location or narrow this query to a descendant.",
+            profile_base_dn=profile.base_dn,
+            base_dn=profile.base_dn,
+            scope=SearchScope.SUBTREE,
+            allow_filter_edit=allow_filter_edit,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        expression = dialog.reviewed_command()
+        scope = dialog.reviewed_scope()
+        try:
+            validate_filter(expression)
+            base_dn = dialog.reviewed_base_dn()
+            if base_dn is None:
+                raise InvalidDnError("A search base is required.")
+        except (FilterSyntaxError, InvalidDnError) as error:
+            QMessageBox.warning(self, "Invalid LDAP search", str(error))
+            return False
+        if allow_filter_edit:
+            self.filter_edit.setPlainText(expression)
         if not self._confirm_leave_entry():
             return False
         try:
@@ -2182,10 +2923,10 @@ class MainWindow(QMainWindow):
             progress: Callable[[int, str], None],
         ) -> list[dict[str, Any]]:
             return self._service(profile, password).search(
-                profile.base_dn,
+                base_dn,
                 expression,
                 attributes=["*", "+"] if include_operational else ["*"],
-                scope="subtree",
+                scope=scope.value,
                 page_size=500,
                 cancelled=cancelled,
                 progress=progress,
@@ -2198,7 +2939,8 @@ class MainWindow(QMainWindow):
                     self,
                     "No entries found",
                     f"No directory entries match this search.\n\nFilter: {expression}\n"
-                    f"Search base: {profile.base_dn or '(server default)'}\n\n"
+                    f"Search base: {base_dn}\n"
+                    f"Scope: {_SEARCH_SCOPE_LABELS[scope]}\n\n"
                     "The current directory view was left unchanged.",
                 )
                 return
@@ -2206,6 +2948,8 @@ class MainWindow(QMainWindow):
                 entries,
                 operational=include_operational,
                 searched_attributes=filter_attribute_names(expression),
+                root_dn=base_dn,
+                search_results=True,
             )
 
         self._run_worker(operation, show_results)
@@ -2218,8 +2962,14 @@ class MainWindow(QMainWindow):
         operational: bool = False,
         searched_attributes: set[str] | None = None,
         root_dn: str | None = None,
+        search_results: bool = False,
+        search_results_truncated: bool = False,
     ) -> None:
         self.tree.clear()
+        self._search_results_active = search_results and bool(entries)
+        self._search_results_more_available = self._search_results_active and (
+            bool(page_cookie) or search_results_truncated
+        )
         self._search_attributes = set(searched_attributes or ())
         self._selected_dn = None
         self.attributes.setRowCount(0)
@@ -2236,6 +2986,7 @@ class MainWindow(QMainWindow):
         self._set_mutations_enabled(
             self._active_profile is not None and not self._active_profile.read_only
         )
+        self._refresh_connection_controls()
 
     def _append_entries(
         self,
@@ -2331,6 +3082,11 @@ class MainWindow(QMainWindow):
         if profile is None:
             return
         try:
+            _validated_search_base(profile.base_dn, distinguished_name)
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid directory location", str(error))
+            return
+        try:
             password = self._profile_password(profile)
         except ConfigurationError as error:
             QMessageBox.critical(self, "Credential error", str(error))
@@ -2364,6 +3120,8 @@ class MainWindow(QMainWindow):
             parent.setData(0, Qt.ItemDataRole.UserRole + 2, next_cookie)
             parent.setData(0, Qt.ItemDataRole.UserRole + 3, True)
             parent.setData(0, Qt.ItemDataRole.UserRole + 5, False)
+            if self._search_results_active and parent.parent() is None:
+                self._search_results_more_available = bool(next_cookie)
 
         def display_failure(message: str) -> None:
             parent.setData(0, Qt.ItemDataRole.UserRole + 5, False)
@@ -2434,6 +3192,11 @@ class MainWindow(QMainWindow):
         if profile is None:
             return
         try:
+            _validated_search_base(profile.base_dn, distinguished_name)
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid directory location", str(error))
+            return
+        try:
             password = self._profile_password(profile)
         except ConfigurationError as error:
             QMessageBox.critical(self, "Credential error", str(error))
@@ -2496,28 +3259,23 @@ class MainWindow(QMainWindow):
             binary_value = False
             rendered_values = []
             for value in normalized_values:
-                if isinstance(value, bytes):
-                    binary_value = True
-                    try:
-                        rendered_values.append(value.decode("utf-8"))
-                    except UnicodeDecodeError:
-                        rendered_values.append(f"<binary value: {len(value)} bytes>")
-                else:
-                    rendered_value = str(value)
-                    if "\n" in rendered_value or "\r" in rendered_value:
-                        binary_value = True
-                    rendered_values.append(rendered_value)
+                rendered_value, value_is_binary = _render_attribute_value(str(name), value)
+                binary_value |= value_is_binary
+                rendered_values.append(rendered_value)
             rendered = "\n".join(rendered_values)
             self.attributes.setItem(row, 1, QTableWidgetItem(rendered))
+            attribute_key = _attribute_name_key(str(name))
             is_operational = _is_operational_attribute(str(name))
-            if is_operational:
+            is_system_read_only = attribute_key in _SYSTEM_READ_ONLY_ATTRIBUTES
+            read_only_tooltip = _read_only_attribute_tooltip(str(name))
+            if read_only_tooltip:
                 for column in range(2):
                     item = self.attributes.item(row, column)
                     font = item.font()
                     font.setItalic(True)
                     item.setFont(font)
-                    item.setToolTip("Operational attribute (read-only)")
-            if binary_value or is_operational or (
+                    item.setToolTip(read_only_tooltip)
+            if binary_value or is_operational or is_system_read_only or (
                 self._active_profile and self._active_profile.read_only
             ):
                 self._readonly_attribute_names.add(name.casefold())
@@ -2577,8 +3335,7 @@ class MainWindow(QMainWindow):
                     font = item.font()
                     font.setBold(matched)
                     item.setFont(font)
-                operational = _is_operational_attribute(name_item.text())
-                tooltip = "Operational attribute (read-only)" if operational else ""
+                tooltip = _read_only_attribute_tooltip(name_item.text())
                 if matched:
                     tooltip += ("\n" if tooltip else "") + "Used in the current search filter"
                 name_item.setToolTip(tooltip)
@@ -2605,6 +3362,7 @@ class MainWindow(QMainWindow):
         self.delete_entry_button.setEnabled(enabled and self._selected_dn is not None)
         self.move_entry_button.setEnabled(enabled and self._selected_dn is not None)
         self.password_button.setEnabled(enabled and self._selected_dn is not None)
+        self.account_button.setEnabled(enabled and self._selected_dn is not None)
 
     def _add_entry(self) -> None:
         profile = self._active_profile
@@ -2622,7 +3380,10 @@ class MainWindow(QMainWindow):
         ) -> dict[str, Any]:
             if cancelled.is_set():
                 return {}
-            return self._service(profile, password).schema_options(cancelled)
+            service = self._service(profile, password)
+            schema = service.schema_options(cancelled)
+            schema["_backend"] = detect_backend(service, cancelled).value
+            return schema
 
         self._run_worker(
             load_schema,
@@ -2643,6 +3404,32 @@ class MainWindow(QMainWindow):
         dn = QLineEdit()
         object_classes = QLineEdit("top")
         attributes = QPlainTextEdit()
+        group_type_panel = QWidget()
+        group_type_layout = QHBoxLayout(group_type_panel)
+        group_type_layout.setContentsMargins(0, 0, 0, 0)
+        group_category = QComboBox()
+        group_category.addItem("Select category", None)
+        group_category.addItem("Security", "security")
+        group_category.addItem("Distribution", "distribution")
+        group_scope = QComboBox()
+        group_scope.addItem("Select scope", None)
+        group_scope.addItem("Global", "global")
+        group_scope.addItem("Domain Local", "domain_local")
+        group_scope.addItem("Universal", "universal")
+        group_type_layout.addWidget(QLabel("Category"))
+        group_type_layout.addWidget(group_category)
+        group_type_layout.addWidget(QLabel("Scope"))
+        group_type_layout.addWidget(group_scope)
+        group_type_panel.setVisible(False)
+
+        def update_group_type_visibility() -> None:
+            is_ad_group = schema.get("_backend") == "active_directory" and any(
+                name.casefold() == "group"
+                for name in object_classes.text().split(",")
+            )
+            group_type_panel.setVisible(is_ad_group)
+
+        object_classes.textChanged.connect(update_group_type_visibility)
         attributes.setPlaceholderText(
             "One attribute=value pair per line\n"
             "Use the schema's required attributes for the selected object classes."
@@ -2662,6 +3449,7 @@ class MainWindow(QMainWindow):
         attribute_schema.setMaximumHeight(120)
         form.addRow("Distinguished name", dn)
         form.addRow("Object classes (comma-separated)", object_classes)
+        form.addRow("Active Directory group type", group_type_panel)
         form.addRow("Directory object-class schema", class_schema)
         form.addRow("Directory attribute schema", attribute_schema)
         form.addRow("Attribute values", attributes)
@@ -2706,6 +3494,32 @@ class MainWindow(QMainWindow):
                 "At least one structural object class is required.",
             )
             return
+        is_ad_group = schema.get("_backend") == "active_directory" and any(
+            name.casefold() == "group" for name in classes
+        )
+        if is_ad_group:
+            if group_category.currentData() is None or group_scope.currentData() is None:
+                QMessageBox.warning(
+                    self,
+                    "Group type required",
+                    "Choose both an Active Directory group category and scope.",
+                )
+                return
+            if any(name.casefold() == "grouptype" for name in values):
+                QMessageBox.warning(
+                    self,
+                    "Use the group type selectors",
+                    "Remove groupType from the attribute values; use the category and scope selectors.",
+                )
+                return
+            values["groupType"] = [
+                str(
+                    encode_ad_group_type(
+                        str(group_category.currentData()),
+                        str(group_scope.currentData()),
+                    )
+                )
+            ]
         known_attributes = {name.casefold() for name in schema["attributes"]}
         unknown_attributes = [
             name
@@ -2979,13 +3793,24 @@ class MainWindow(QMainWindow):
         if profile is None or profile.read_only or not distinguished_name:
             return
         recursive = QCheckBox("Delete descendants recursively")
-        if self.configuration.preferences.require_delete_confirmation:
+        require_confirmation = self._session_require_delete_confirmation
+        if require_confirmation is None:
+            require_confirmation = self.configuration.preferences.require_delete_confirmation
+        if require_confirmation:
             dialog = QDialog(self)
             dialog.setWindowTitle("Delete directory entry")
             layout = QVBoxLayout(dialog)
             layout.addWidget(QLabel(f"Delete {distinguished_name}? This cannot be undone."))
+            layout.addWidget(
+                QLabel(
+                    "If this is a non-empty container, a regular delete is rejected with "
+                    "LDAP NOT_ALLOWED_ON_NON_LEAF. Select recursive deletion only if its "
+                    "descendants should also be removed."
+                )
+            )
             layout.addWidget(recursive)
-            skip = QCheckBox("Don't ask again before deleting entries")
+            skip = QCheckBox("Do not ask again")
+            skip.setToolTip("Suppresses deletion prompts for the rest of this session.")
             layout.addWidget(skip)
             buttons = QDialogButtonBox(
                 QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.Cancel
@@ -2996,8 +3821,8 @@ class MainWindow(QMainWindow):
             layout.addWidget(buttons)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
-            if skip.isChecked() and not self._set_directory_confirmation("delete", False):
-                return
+            if skip.isChecked():
+                self._session_require_delete_confirmation = False
         recursive_delete = recursive.isChecked()
         try:
             password = self._profile_password(profile)
@@ -3072,27 +3897,34 @@ class MainWindow(QMainWindow):
 
         self._run_worker(operation, self._reconnect_after_entry_removed)
 
-    def _change_password(self) -> None:
+    def _show_account_actions(self) -> None:
+        profile = self._active_profile
+        if profile is None or profile.read_only or not self._selected_dn:
+            return
+        menu = QMenu(self)
+        for label, state in (
+            ("Enable account", AccountState.ENABLED),
+            ("Disable account", AccountState.DISABLED),
+            ("Unlock account", None),
+        ):
+            action = menu.addAction(label)
+            action.triggered.connect(
+                lambda _checked=False, chosen_state=state:
+                    self._run_account_state_action(chosen_state)
+            )
+        menu.exec(
+            self.account_button.mapToGlobal(QPoint(0, self.account_button.height()))
+        )
+
+    def _run_account_state_action(self, state: AccountState | None) -> None:
         profile = self._active_profile
         distinguished_name = self._selected_dn
         if profile is None or profile.read_only or not distinguished_name:
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Change directory password")
-        form = QFormLayout(dialog)
-        old_password = QLineEdit()
-        old_password.setEchoMode(QLineEdit.EchoMode.Password)
-        new_password = QLineEdit()
-        new_password.setEchoMode(QLineEdit.EchoMode.Password)
-        form.addRow("Current password (optional for administrator resets)", old_password)
-        form.addRow("New password", new_password)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if dialog.exec() != QDialog.DialogCode.Accepted or not new_password.text():
+        if self._has_unsaved_changes():
+            QMessageBox.information(
+                self, "Unsaved changes", "Save or discard pending edits before changing account state."
+            )
             return
         try:
             password = self._profile_password(profile)
@@ -3103,15 +3935,107 @@ class MainWindow(QMainWindow):
         def operation(
             cancelled: Event,
             _progress: Callable[[int, str], None],
-        ) -> None:
-            self._service(profile, password).change_password(
-                distinguished_name,
-                new_password.text(),
-                old_password.text() or None,
-                cancelled,
+        ) -> PreparedMutation:
+            service = self._service(profile, password)
+            backend = detect_backend(service, cancelled)
+            resolver = DirectoryResolver(create_adapter(service, backend))
+            if state is None:
+                return resolver.prepare_unlock_account(distinguished_name, cancelled=cancelled)
+            return resolver.prepare_account_state(
+                distinguished_name, state, cancelled=cancelled
             )
 
-        self._run_worker(operation, lambda _result: self._load_entry(distinguished_name))
+        self._run_worker(
+            operation,
+            lambda prepared: self._display_intent_result(profile, prepared),
+        )
+
+    def _change_password(self) -> None:
+        profile = self._active_profile
+        distinguished_name = self._selected_dn
+        if profile is None or profile.read_only or not distinguished_name:
+            return
+        if profile.transport == "plain":
+            QMessageBox.warning(
+                self,
+                "Secure connection required",
+                "Password changes and resets are blocked over plain LDAP. Password values "
+                "would be sent without encryption, and Active Directory may reject them "
+                "with WILL_NOT_PERFORM. Connect with LDAPS or StartTLS.",
+            )
+            return
+        if self._has_unsaved_changes():
+            QMessageBox.information(
+                self, "Unsaved changes", "Save or discard pending edits before changing a password."
+            )
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Change directory password")
+        form = QFormLayout(dialog)
+        old_password = QLineEdit()
+        old_password.setEchoMode(QLineEdit.EchoMode.Password)
+        new_password = QLineEdit()
+        new_password.setEchoMode(QLineEdit.EchoMode.Password)
+        force_change = QCheckBox("Force change at next logon (Active Directory only)")
+        form.addRow("Current password (optional for administrator resets)", old_password)
+        form.addRow("New password", new_password)
+        form.addRow(force_change)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if not new_password.text():
+            QMessageBox.information(
+                self, "Password required", "Enter a new password before continuing."
+            )
+            return
+        old_value = old_password.text() or None
+        new_value = new_password.text()
+        force_change_value = force_change.isChecked()
+        if old_value is not None and force_change_value:
+            QMessageBox.warning(
+                self,
+                "Choose one password operation",
+                "Force change at next logon is available for administrator resets. "
+                "Clear the current password to use that reset workflow.",
+            )
+            return
+        try:
+            password = self._profile_password(profile)
+        except ConfigurationError as error:
+            QMessageBox.critical(self, "Credential error", str(error))
+            return
+
+        def operation(
+            cancelled: Event,
+            _progress: Callable[[int, str], None],
+        ) -> PreparedMutation | None:
+            service = self._service(profile, password)
+            if old_value is not None:
+                service.change_password(
+                    distinguished_name, new_value, old_value, cancelled
+                )
+                return None
+            backend = detect_backend(service, cancelled)
+            resolver = DirectoryResolver(create_adapter(service, backend))
+            return resolver.prepare_password_reset(
+                distinguished_name,
+                new_value,
+                force_change=force_change_value,
+                cancelled=cancelled,
+            )
+
+        def completed(prepared: PreparedMutation | None) -> None:
+            if prepared is None:
+                self._load_entry(distinguished_name)
+            else:
+                self._display_intent_result(profile, prepared)
+
+        self._run_worker(operation, completed)
 
     def _session_state(self, profile: DirectoryProfile) -> str:
         active = self._active_profile
@@ -3205,6 +4129,8 @@ class MainWindow(QMainWindow):
             return
         if action == COUNT_PEOPLE:
             self._count_people(profile)
+        elif action == COUNT_OBJECTS:
+            self._count_objects(profile)
         else:
             self._show_monitor(profile)
 
@@ -3216,36 +4142,101 @@ class MainWindow(QMainWindow):
                 "See Help → Data Lens help → Directory information for people counts.",
             )
             return
-        locations = ["The profile's starting location and everything below it"]
+        locations = [(f"Profile Base DN: {profile.base_dn}", profile.base_dn)]
         if self._selected_dn and self._selected_dn.casefold() != profile.base_dn.casefold():
             label = self._selected_item.text(0) if self._selected_item else self._selected_dn
-            locations.append(f"The selected location: {label}")
-        choice, accepted = QInputDialog.getItem(
-            self, "Count people", "Where should I start? Select a location in the "
-            "directory tree first to count only that location.", locations, 0, False
-        )
-        if not accepted:
+            locations.append((f"Selected tree entry: {label}", self._selected_dn))
+        dialog = DirectoryCountDialog(locations, "Count people", self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        base_dn = self._selected_dn if choice != locations[0] else profile.base_dn
+        base_dn = dialog.selected_base_dn()
+        scope = dialog.selected_scope()
         if not base_dn:
+            return
+        try:
+            base_dn = _validated_search_base(profile.base_dn, base_dn)
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid search base", str(error))
             return
         try:
             password = self._profile_password(profile)
         except ConfigurationError as error:
             QMessageBox.critical(self, "Credential error", str(error))
             return
-        self.ai_output.setPlainText("Counting visible people; this may take some time.")
+        self.ai_output.setPlainText(
+            f"Counting visible people with {_SEARCH_SCOPE_LABELS[scope]} scope; "
+            "this may take some time."
+        )
 
         def operation(cancelled: Event, progress: Callable[[int, str], None]) -> int:
             service = self._service(profile, password)
             adapter = create_adapter(service, detect_backend(service, cancelled))
-            return service.count_entries(base_dn, adapter.user_filter(), cancelled, progress)
+            return service.count_entries(
+                base_dn,
+                adapter.user_filter(),
+                cancelled,
+                progress,
+                scope=scope.value,
+            )
 
         def completed(count: int) -> None:
             self.ai_output.setPlainText(
-                f"Counted {count} people visible to this account under {base_dn}.\n"
-                "This covers the selected location only. Permissions may hide entries, "
-                "and the directory may change during the count."
+                f"Counted {count} visible people at {base_dn} "
+                f"using {_SEARCH_SCOPE_LABELS[scope]} scope.\n"
+                "Permissions may hide entries, and the directory may change during the count."
+            )
+
+        self._run_worker(operation, completed, on_failure=self._directory_information_error)
+
+    def _count_objects(self, profile: DirectoryProfile) -> None:
+        if not profile.base_dn:
+            QMessageBox.information(
+                self, "Choose a starting location",
+                "Set a directory starting location in the connection profile first. "
+                "See Help → Data Lens help → Directory information for object counts.",
+            )
+            return
+        dialog = DirectoryCountDialog(
+            [(f"Profile Base DN: {profile.base_dn}", profile.base_dn)],
+            "Count directory objects",
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        base_dn = dialog.selected_base_dn()
+        scope = dialog.selected_scope()
+        if not base_dn:
+            return
+        try:
+            base_dn = _validated_search_base(profile.base_dn, base_dn)
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid search base", str(error))
+            return
+        try:
+            password = self._profile_password(profile)
+        except ConfigurationError as error:
+            QMessageBox.critical(self, "Credential error", str(error))
+            return
+        self.ai_output.setPlainText(
+            f"Counting visible directory objects with {_SEARCH_SCOPE_LABELS[scope]} scope; "
+            "this may take some time."
+        )
+
+        def operation(cancelled: Event, progress: Callable[[int, str], None]) -> int:
+            service = self._service(profile, password)
+            return service.count_entries(
+                base_dn,
+                "(objectClass=*)",
+                cancelled,
+                progress,
+                scope=scope.value,
+            )
+
+        def completed(count: int) -> None:
+            self.ai_output.setPlainText(
+                f"Counted {count} visible directory objects at {base_dn} "
+                f"using {_SEARCH_SCOPE_LABELS[scope]} scope.\n"
+                "Permissions may hide entries, and the directory may change during the count."
             )
 
         self._run_worker(operation, completed, on_failure=self._directory_information_error)
@@ -3364,7 +4355,7 @@ class MainWindow(QMainWindow):
         self.ai_explanation.clear()
         session_command = parse_session_command(request)
         if session_command is not None:
-            if session_command.action in (COUNT_PEOPLE, MONITOR):
+            if session_command.action in (COUNT_PEOPLE, COUNT_OBJECTS, MONITOR):
                 self.ai_output.clear()
                 self._run_directory_information(session_command.action)
             else:
@@ -3535,13 +4526,17 @@ class MainWindow(QMainWindow):
                 spec = prepared.spec
                 lines.extend([
                     f"Resolved LDAP filter: {spec.filter}",
-                    f"Base: {spec.base_dn or profile.base_dn or '(server default)'}",
+                    f"Profile Base DN (default): {profile.base_dn or '(not set)'}",
                     (
                         f"Scope: {spec.scope.value}; attributes: {', '.join(spec.attributes)}; "
                         f"maximum results: {spec.size_limit}."
                     ),
                     "This is the proposed filter before any review edits.",
                 ])
+                if spec.base_dn and spec.base_dn != profile.base_dn:
+                    lines.append(
+                        f"Resolver-suggested base (not selected): {spec.base_dn}"
+                    )
             else:
                 lines.extend([
                     "The resolver needs clarification:",
@@ -3582,19 +4577,35 @@ class MainWindow(QMainWindow):
                 return
             spec = prepared.spec
             summary = (
-                f"Base: {spec.base_dn or profile.base_dn or '(server default)'}\n"
-                f"Scope: {spec.scope.value}\n"
+                f"Profile Base DN (default): {profile.base_dn or '(not set)'}\n"
+                f"Scope: {_SEARCH_SCOPE_LABELS[spec.scope]}\n"
                 f"Return attributes: {', '.join(spec.attributes)}\n"
                 f"Maximum results: {spec.size_limit}"
             )
+            if spec.base_dn and spec.base_dn != profile.base_dn:
+                summary += f"\nResolver-suggested base (not selected): {spec.base_dn}"
             self.ai_output.setPlainText(f"Validated search proposal:\n{summary}")
             self.filter_edit.setPlainText(spec.filter)
-            if not self._requires_ai_confirmation():
-                self._run_prepared_search(profile, spec)
-                return
-            dialog = CommandReviewDialog(spec.filter, self, summary)
+            dialog = CommandReviewDialog(
+                spec.filter,
+                self,
+                summary,
+                profile_base_dn=profile.base_dn,
+                base_dn=profile.base_dn,
+                scope=spec.scope,
+                allow_filter_edit=self._requires_ai_confirmation(),
+            )
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                reviewed = spec.model_copy(update={"filter": dialog.reviewed_command()})
+                base_dn = dialog.reviewed_base_dn()
+                if base_dn is None:
+                    return
+                reviewed = spec.model_copy(
+                    update={
+                        "filter": dialog.reviewed_command(),
+                        "base_dn": base_dn,
+                        "scope": dialog.reviewed_scope(),
+                    }
+                )
                 self.filter_edit.setPlainText(reviewed.filter)
                 self._run_prepared_search(profile, reviewed)
             return
@@ -3629,7 +4640,7 @@ class MainWindow(QMainWindow):
                 )
                 return
             epoch = self._connection_epoch
-            dialog = MutationReviewDialog(prepared.preview.model_dump_json(indent=2), self)
+            dialog = MutationReviewDialog(_format_mutation_preview(prepared.preview), self)
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
             audit = LocalAuditLog(self.store.path.parent / "logs" / "datalens-audit.jsonl")
             if not accepted:
@@ -3679,6 +4690,12 @@ class MainWindow(QMainWindow):
     def _run_prepared_search(self, profile: DirectoryProfile, spec: SearchSpec) -> None:
         if self._active_profile is not profile:
             return
+        try:
+            base_dn = _validated_search_base(profile.base_dn, spec.base_dn)
+        except InvalidDnError as error:
+            QMessageBox.warning(self, "Invalid search base", str(error))
+            return
+        spec = spec.model_copy(update={"base_dn": base_dn})
         if not self._confirm_leave_entry():
             return
         try:
@@ -3723,6 +4740,8 @@ class MainWindow(QMainWindow):
                 safe_entries,
                 searched_attributes=filter_attribute_names(spec.filter),
                 root_dn=result.base_dn,
+                search_results=True,
+                search_results_truncated=result.truncated,
             )
             if result.truncated:
                 self.statusBar().showMessage(
@@ -3804,14 +4823,12 @@ class MainWindow(QMainWindow):
         if not generated:
             return
         self.ai_output.setPlainText(generated)
-        if not self._requires_ai_confirmation():
-            if self._active_profile is not None:
-                self._run_directory_search(self._active_profile, generated)
-            return
-        dialog = CommandReviewDialog(generated, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.filter_edit.setPlainText(dialog.reviewed_command())
-            self._execute_filter()
+        if self._active_profile is not None:
+            self._run_directory_search(
+                self._active_profile,
+                generated,
+                allow_filter_edit=self._requires_ai_confirmation(),
+            )
 
     def _offer_suggested_query(self, filter_expression: str) -> None:
         self.ai_output.setPlainText(
@@ -3988,6 +5005,8 @@ class MainWindow(QMainWindow):
         action = self.directory_confirmation_actions[operation]
         with QSignalBlocker(action):
             action.setChecked(enabled)
+        if operation == "delete" and enabled:
+            self._session_require_delete_confirmation = None
         return True
 
     def _confirm_directory_change(self, operation: str, message: str) -> bool:
@@ -4062,12 +5081,28 @@ class MainWindow(QMainWindow):
         self.model_status_label.setText(text)
         self.model_status_label.setToolTip(tooltip)
 
+    def _update_directory_status_bar(self) -> None:
+        self._refresh_profile_display_names()
+        profile = self._active_profile
+        if profile is not None and not self._connecting:
+            read_only_badge = " [Read-Only]" if profile.read_only else ""
+            text = f"Directory: {profile.name}{read_only_badge}"
+        else:
+            text = "Directory: not connected"
+        self.directory_status_label.setText(text)
+        self.directory_status_label.setToolTip(text)
+        self.directory_status_bar_label.setText(text)
+        self.directory_status_bar_label.setToolTip(text)
+
     def _service(self, profile: DirectoryProfile, password: str | None) -> LDAPService:
         return LDAPService(
             profile,
             password,
             self.vault.get_client_key_passphrase(profile),
             self.trust_store,
+            audit_log=DirectoryWriteAuditLog(
+                self.store.path.parent / "logs" / "directory-write-audit.jsonl"
+            ),
         )
 
     def _cancel_operation(self) -> None:
@@ -4117,6 +5152,7 @@ class MainWindow(QMainWindow):
 
         worker.signals.finished.connect(deliver_finished)
         self._workers.add(worker)
+        self._refresh_profile_display_names()
         self._refresh_lens_controls()
         self._update_save_enabled()
         self._current_worker = worker
@@ -4132,6 +5168,7 @@ class MainWindow(QMainWindow):
 
     def _worker_finished(self, worker: DirectoryWorker) -> None:
         self._workers.discard(worker)
+        self._refresh_profile_display_names()
         self._refresh_lens_controls()
         self._update_save_enabled()
         if self._current_worker is worker:
@@ -4169,6 +5206,7 @@ class MainWindow(QMainWindow):
         profile = self._active_profile
         self._active_profile = None
         self._connecting = False
+        self._update_directory_status_bar()
         self.data_lens_tab.set_service(None)
         self._schema_options = {}
         self._known_object_classes = []
@@ -4204,6 +5242,9 @@ class MainWindow(QMainWindow):
 
     def _open_data_lens_help(self) -> None:
         CopyableTextDialog("Data Lens help", format_help_catalog(get_help_catalog()), self).exec()
+
+    def _open_help_guide(self) -> None:
+        HelpGuideDialog(self).exec()
 
     def _append_log_message(self, message: str) -> None:
         self.log_output.appendPlainText(message)

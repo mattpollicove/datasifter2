@@ -1,7 +1,7 @@
 # DataSifter bill of materials
 
 Application version: **0.010**
-Generated: 2026-12-04T15:58:32.424848+00:00
+Generated: 2026-12-06T23:21:37.187941+00:00
 
 Generated from the project manifest, installed distribution metadata, source files,
 and available packaged native binaries. Exact versions reflect this build environment.
@@ -117,6 +117,7 @@ their exact contents. See the specification and README for feature descriptions.
 | [src/datasifter/datalens/service.py](./src/datasifter/datalens/service.py) | source |
 | [src/datasifter/diagnostics.py](./src/datasifter/diagnostics.py) | source |
 | [src/datasifter/directory/__init__.py](./src/datasifter/directory/__init__.py) | source |
+| [src/datasifter/directory/audit.py](./src/datasifter/directory/audit.py) | source |
 | [src/datasifter/directory/filters.py](./src/datasifter/directory/filters.py) | source |
 | [src/datasifter/directory/ldif.py](./src/datasifter/directory/ldif.py) | source |
 | [src/datasifter/directory/service.py](./src/datasifter/directory/service.py) | source |
@@ -129,6 +130,7 @@ their exact contents. See the specification and README for feature descriptions.
 | [src/datasifter/ui/about_dialog.py](./src/datasifter/ui/about_dialog.py) | source |
 | [src/datasifter/ui/data_lens.py](./src/datasifter/ui/data_lens.py) | source |
 | [src/datasifter/ui/data_lens_tab.py](./src/datasifter/ui/data_lens_tab.py) | source |
+| [src/datasifter/ui/help_guide.py](./src/datasifter/ui/help_guide.py) | source |
 | [src/datasifter/ui/main_window.py](./src/datasifter/ui/main_window.py) | source |
 | [src/datasifter/ui/model_dialog.py](./src/datasifter/ui/model_dialog.py) | source |
 | [src/datasifter/ui/settings_dialog.py](./src/datasifter/ui/settings_dialog.py) | source |
@@ -150,8 +152,10 @@ their exact contents. See the specification and README for feature descriptions.
 | [tests/test_delete_identifier.py](./tests/test_delete_identifier.py) | test |
 | [tests/test_delete_user.py](./tests/test_delete_user.py) | test |
 | [tests/test_diagnostics.py](./tests/test_diagnostics.py) | test |
+| [tests/test_directory_audit.py](./tests/test_directory_audit.py) | test |
 | [tests/test_directory_service.py](./tests/test_directory_service.py) | test |
 | [tests/test_filters.py](./tests/test_filters.py) | test |
+| [tests/test_help_guide.py](./tests/test_help_guide.py) | test |
 | [tests/test_ldif.py](./tests/test_ldif.py) | test |
 | [tests/test_live_datalens.py](./tests/test_live_datalens.py) | test |
 | [tests/test_live_ldap.py](./tests/test_live_ldap.py) | test |

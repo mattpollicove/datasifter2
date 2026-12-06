@@ -71,6 +71,7 @@ def test_search_spec_validates_filter_base_and_attributes():
     SearchSpec(filter="(userAccountControl:1.2.840.113556.1.4.803:=2)")
     for invalid in (
         {"filter": "uid=ada"},
+        {"filter": "(cn=raw\x00nul)"},
         {"base_dn": "not a dn"},
         {"attributes": []},
         {"attributes": ["bad name"]},

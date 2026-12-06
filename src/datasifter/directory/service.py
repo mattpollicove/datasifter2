@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from threading import Event, Thread
 from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
 from ldap3 import (
     ALL,
@@ -32,6 +33,7 @@ from ldap3.core.exceptions import LDAPOperationResult
 from ldap3.protocol.rfc4512 import constant_to_class_kind
 
 from datasifter.config import DirectoryProfile
+from datasifter.directory.audit import DirectoryWriteAuditLog
 from datasifter.directory.ldif import LDIFModification, LDIFRecord
 from datasifter.security.certificates import CertificateTrustStore
 
@@ -43,9 +45,15 @@ class LDAPOperationError(RuntimeError):
 class LDAPResultError(LDAPOperationError):
     """A directory operation failed with an LDAP protocol result code."""
 
-    def __init__(self, message: str, result_code: int | None) -> None:
+    def __init__(
+        self,
+        message: str,
+        result_code: int | None,
+        diagnostic_message: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.result_code = result_code
+        self.diagnostic_message = diagnostic_message if diagnostic_message is not None else message
 
 
 class LDAPImportError(LDAPOperationError):
@@ -59,6 +67,7 @@ MODIFY_OPERATIONS = {
 }
 protocol_logger = logging.getLogger("datasifter.protocol")
 _UNPARSED_FILTER = "<redacted>"
+_PASSWORD_ATTRIBUTES = frozenset({"userpassword", "unicodepwd"})
 
 
 def _dn_depth(distinguished_name: str) -> int:
@@ -72,6 +81,25 @@ def _dn_depth(distinguished_name: str) -> int:
         elif character == ",":
             depth += 1
     return depth
+
+
+def _dn_parent(distinguished_name: str) -> str:
+    escaped = False
+    for index, character in enumerate(distinguished_name):
+        if escaped:
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        elif character == ",":
+            return distinguished_name[index + 1 :]
+    return ""
+
+
+def _contains_password_attribute(attributes: Sequence[str]) -> bool:
+    return any(
+        attribute.split(";", 1)[0].casefold() in _PASSWORD_ATTRIBUTES
+        for attribute in attributes
+    )
 
 
 def _redact_request_value(value: Any, key: str, request_type: str) -> Any:
@@ -242,11 +270,13 @@ class LDAPService:
         password: str | None,
         client_key_passphrase: str | None = None,
         trust_store: CertificateTrustStore | None = None,
+        audit_log: DirectoryWriteAuditLog | None = None,
     ) -> None:
         self.profile = profile
         self.password = password
         self.client_key_passphrase = client_key_passphrase
         self.trust_store = trust_store or CertificateTrustStore()
+        self.audit_log = audit_log
 
     def test_network(self, cancelled: Event | None = None) -> str:
         """Check TCP reachability without sending LDAP credentials."""
@@ -347,9 +377,9 @@ class LDAPService:
         tls = None
         use_ssl = self.profile.transport == "ldaps"
         if self.profile.transport != "plain":
-            ca_certificate = self.profile.ca_certificate or (
-                self.trust_store.pem_for_profile(self.profile) or ""
-            )
+            ca_certificate = self.profile.ca_certificate or self.trust_store.pem_for_profile(
+                self.profile
+            ) or ""
             tls = Tls(
                 validate=ssl.CERT_REQUIRED,
                 ca_certs_file=ca_certificate or None,
@@ -386,6 +416,7 @@ class LDAPService:
             "password": password,
             "authentication": authentication,
             "auto_bind": False,
+            "auto_referrals": self.profile.chase_referrals,
             "raise_exceptions": True,
             "receive_timeout": 30,
         }
@@ -432,7 +463,14 @@ class LDAPService:
             if cancelled and cancelled.is_set():
                 _raise_if_cancelled(cancelled, write_operation)
             code = error.result if isinstance(error.result, int) else None
-            raise LDAPResultError(f"LDAP operation failed: {error}", code) from error
+            diagnostic = (
+                getattr(error, "message", None)
+                or getattr(error, "description", None)
+                or str(error)
+            )
+            raise LDAPResultError(
+                f"LDAP operation failed: {error}", code, str(diagnostic)
+            ) from error
         except Exception as error:
             if cancelled and cancelled.is_set():
                 _raise_if_cancelled(cancelled, write_operation)
@@ -473,7 +511,16 @@ class LDAPService:
     @classmethod
     def _result_error(cls, connection: Connection, prefix: str) -> LDAPResultError:
         code = connection.result.get("result")
-        return LDAPResultError(cls._result_message(connection, prefix), code if isinstance(code, int) else None)
+        diagnostic = (
+            connection.result.get("message")
+            or connection.result.get("description")
+            or "server returned no detail"
+        )
+        return LDAPResultError(
+            cls._result_message(connection, prefix),
+            code if isinstance(code, int) else None,
+            str(diagnostic),
+        )
 
     def search(
         self,
@@ -550,11 +597,16 @@ class LDAPService:
         filter_expression: str,
         cancelled: Event | None = None,
         progress: Callable[[int, str], None] | None = None,
+        *,
+        scope: str = "subtree",
     ) -> int:
-        """Count visible entries through a complete paged search without fetching attributes."""
+        """Count visible entries in the selected scope through a complete paged search."""
         from datasifter.directory.filters import validate_filter
 
         validate_filter(filter_expression)
+        scopes = {"base": BASE, "level": LEVEL, "subtree": SUBTREE}
+        if scope not in scopes:
+            raise ValueError(f"Unsupported LDAP search scope: {scope}")
         total = 0
         cookie = None
         with self._connection(cancelled) as connection:
@@ -564,7 +616,7 @@ class LDAPService:
                     connection.search(
                         search_base=base_dn,
                         search_filter=filter_expression,
-                        search_scope=SUBTREE,
+                        search_scope=scopes[scope],
                         attributes=["1.1"],
                         paged_size=500,
                         paged_cookie=cookie,
@@ -572,7 +624,7 @@ class LDAPService:
                 finally:
                     _log_protocol_request(
                         "searchRequest", connection, base=base_dn,
-                        filter=_redact_filter_values(filter_expression), scope="SUBTREE",
+                        filter=_redact_filter_values(filter_expression), scope=scope.upper(),
                         attributes=["1.1"], page_size=500,
                         page_cookie="<present>" if cookie else "",
                     )
@@ -792,6 +844,112 @@ class LDAPService:
             raise LDAPOperationError(f"Directory entry was not found: {distinguished_name}")
         return results[0]
 
+    def _audit_snapshot(
+        self,
+        distinguished_name: str | None,
+        cancelled: Event | None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        if distinguished_name is None:
+            return None, "not_applicable"
+        try:
+            entries = self.search(
+                distinguished_name,
+                "(objectClass=*)",
+                scope="base",
+                cancelled=cancelled,
+            )
+        except LDAPOperationError:
+            return None, "unavailable"
+        if not entries:
+            return None, "not_found"
+        entry = entries[0]
+        attributes = entry.get("attributes")
+        if not isinstance(attributes, dict):
+            return None, "unavailable"
+        return attributes, "captured"
+
+    def _run_audited_write(
+        self,
+        operation: str,
+        target_dn: str,
+        action: Callable[[], None],
+        *,
+        source_dn: str | None = None,
+        after_dn: str | None = None,
+        requested_changes: dict[str, Any] | None = None,
+        cancelled: Event | None = None,
+    ) -> None:
+        audit = self.audit_log
+        if audit is None:
+            action()
+            return
+
+        event_id = uuid4().hex
+        try:
+            audit.record_write(
+                event_id=event_id,
+                profile=self.profile,
+                operation=operation,
+                target_dn=target_dn,
+                source_dn=source_dn,
+                outcome="attempted",
+                requested_changes=requested_changes,
+            )
+        except OSError as error:
+            raise LDAPOperationError(
+                "The directory write was blocked because its audit attempt could not be "
+                f"recorded locally: {error}"
+            ) from error
+
+        before, before_status = self._audit_snapshot(source_dn or target_dn, cancelled)
+        try:
+            action()
+        except Exception as error:
+            after, after_status = self._audit_snapshot(after_dn, cancelled)
+            try:
+                audit.record_write(
+                    event_id=event_id,
+                    profile=self.profile,
+                    operation=operation,
+                    target_dn=target_dn,
+                    source_dn=source_dn,
+                    outcome="error",
+                    before=before,
+                    after=after,
+                    before_status=before_status,
+                    after_status=after_status,
+                    requested_changes=requested_changes,
+                    error_type=type(error).__name__,
+                )
+            except OSError as audit_error:
+                raise LDAPOperationError(
+                    f"The directory write failed or its outcome is unknown "
+                    f"({type(error).__name__}), and the final audit record could not be "
+                    f"saved: {audit_error}. Verify the directory before retrying."
+                ) from audit_error
+            raise
+
+        after, after_status = self._audit_snapshot(after_dn, cancelled)
+        try:
+            audit.record_write(
+                event_id=event_id,
+                profile=self.profile,
+                operation=operation,
+                target_dn=target_dn,
+                source_dn=source_dn,
+                outcome="success",
+                before=before,
+                after=after,
+                before_status=before_status,
+                after_status=after_status,
+                requested_changes=requested_changes,
+            )
+        except OSError as error:
+            raise LDAPOperationError(
+                "The directory change was applied, but its final audit record could not be "
+                f"saved: {error}. Verify the directory before retrying."
+            ) from error
+
     def add_entry(
         self,
         distinguished_name: str,
@@ -800,27 +958,38 @@ class LDAPService:
     ) -> None:
         self._ensure_writable()
         _raise_if_cancelled(cancelled, write=True)
+        self._ensure_secure_password_transport(attributes)
         if not any(
             name.casefold() == "objectclass"
             and any(value not in ("", b"") for value in values)
             for name, values in attributes.items()
         ):
             raise ValueError("New entries must include a non-empty objectClass value.")
-        started = perf_counter()
-        with self._connection(cancelled, write_operation=True) as connection:
-            _raise_if_cancelled(cancelled, write=True)
-            try:
-                added = connection.add(distinguished_name, attributes=attributes)
-            finally:
-                _log_protocol_request(
-                    "addRequest",
-                    connection,
-                    dn=distinguished_name,
-                    attributes={name: "<redacted>" for name in attributes},
-                )
-            if not added:
-                raise self._result_error(connection, "Unable to add entry")
-        self._log_operation("add", started)
+        def add() -> None:
+            started = perf_counter()
+            with self._connection(cancelled, write_operation=True) as connection:
+                _raise_if_cancelled(cancelled, write=True)
+                try:
+                    added = connection.add(distinguished_name, attributes=attributes)
+                finally:
+                    _log_protocol_request(
+                        "addRequest",
+                        connection,
+                        dn=distinguished_name,
+                        attributes={name: "<redacted>" for name in attributes},
+                    )
+                if not added:
+                    raise self._result_error(connection, "Unable to add entry")
+            self._log_operation("add", started)
+
+        self._run_audited_write(
+            "create",
+            distinguished_name,
+            add,
+            after_dn=distinguished_name,
+            requested_changes=attributes,
+            cancelled=cancelled,
+        )
 
     def modify_entry(
         self,
@@ -830,6 +999,7 @@ class LDAPService:
     ) -> None:
         self._ensure_writable()
         _raise_if_cancelled(cancelled, write=True)
+        self._ensure_secure_password_transport(tuple(changes))
         operations: dict[str, list[tuple[int, Any]]] = {}
         for attribute, updates in changes.items():
             operations[attribute] = []
@@ -837,24 +1007,39 @@ class LDAPService:
                 if operation not in MODIFY_OPERATIONS:
                     raise ValueError(f"Unsupported LDAP modify operation: {operation}")
                 operations[attribute].append((MODIFY_OPERATIONS[operation], values))
-        started = perf_counter()
-        with self._connection(cancelled, write_operation=True) as connection:
-            _raise_if_cancelled(cancelled, write=True)
-            try:
-                modified = connection.modify(distinguished_name, operations)
-            finally:
-                _log_protocol_request(
-                    "modifyRequest",
-                    connection,
-                    dn=distinguished_name,
-                    changes={
-                        name: [(operation, "<redacted>") for operation, _values in updates]
-                        for name, updates in changes.items()
-                    },
-                )
-            if not modified:
-                raise self._result_error(connection, "Unable to modify entry")
-        self._log_operation("modify", started)
+        def modify() -> None:
+            started = perf_counter()
+            with self._connection(cancelled, write_operation=True) as connection:
+                _raise_if_cancelled(cancelled, write=True)
+                try:
+                    modified = connection.modify(distinguished_name, operations)
+                finally:
+                    _log_protocol_request(
+                        "modifyRequest",
+                        connection,
+                        dn=distinguished_name,
+                        changes={
+                            name: [(operation, "<redacted>") for operation, _values in updates]
+                            for name, updates in changes.items()
+                        },
+                    )
+                if not modified:
+                    raise self._result_error(connection, "Unable to modify entry")
+            self._log_operation("modify", started)
+
+        audit_operation = (
+            "password_reset"
+            if _contains_password_attribute(tuple(changes))
+            else "update"
+        )
+        self._run_audited_write(
+            audit_operation,
+            distinguished_name,
+            modify,
+            after_dn=distinguished_name,
+            requested_changes=changes,
+            cancelled=cancelled,
+        )
 
     def modify_entry_ordered(
         self,
@@ -867,35 +1052,63 @@ class LDAPService:
         _raise_if_cancelled(cancelled, write=True)
         if not modifications:
             raise ValueError("At least one LDAP modification is required.")
-        started = perf_counter()
-        with self._connection(cancelled, write_operation=True) as connection:
-            for modification in modifications:
-                _raise_if_cancelled(cancelled, write=True)
-                if modification.operation not in MODIFY_OPERATIONS:
-                    raise ValueError(
-                        f"Unsupported LDAP modify operation: {modification.operation}"
-                    )
-                changes = {
-                    modification.attribute: [
-                        (MODIFY_OPERATIONS[modification.operation], list(modification.values))
-                    ]
-                }
-                try:
-                    modified = connection.modify(distinguished_name, changes)
-                finally:
-                    _log_protocol_request(
-                        "modifyRequest",
-                        connection,
-                        dn=distinguished_name,
-                        changes={
-                            modification.attribute: [
-                                (modification.operation, "<redacted>")
-                            ]
-                        },
-                    )
-                if not modified:
-                    raise self._result_error(connection, "Unable to modify entry")
-        self._log_operation("modify", started)
+        self._ensure_secure_password_transport(
+            tuple(modification.attribute for modification in modifications)
+        )
+        def modify_ordered() -> None:
+            started = perf_counter()
+            with self._connection(cancelled, write_operation=True) as connection:
+                for modification in modifications:
+                    _raise_if_cancelled(cancelled, write=True)
+                    if modification.operation not in MODIFY_OPERATIONS:
+                        raise ValueError(
+                            f"Unsupported LDAP modify operation: {modification.operation}"
+                        )
+                    changes = {
+                        modification.attribute: [
+                            (
+                                MODIFY_OPERATIONS[modification.operation],
+                                list(modification.values),
+                            )
+                        ]
+                    }
+                    try:
+                        modified = connection.modify(distinguished_name, changes)
+                    finally:
+                        _log_protocol_request(
+                            "modifyRequest",
+                            connection,
+                            dn=distinguished_name,
+                            changes={
+                                modification.attribute: [
+                                    (modification.operation, "<redacted>")
+                                ]
+                            },
+                        )
+                    if not modified:
+                        raise self._result_error(connection, "Unable to modify entry")
+            self._log_operation("modify", started)
+
+        requested_changes: dict[str, Any] = {}
+        for modification in modifications:
+            requested_changes.setdefault(modification.attribute, []).append(
+                (modification.operation, list(modification.values))
+            )
+        audit_operation = (
+            "password_reset"
+            if _contains_password_attribute(
+                tuple(modification.attribute for modification in modifications)
+            )
+            else "update"
+        )
+        self._run_audited_write(
+            audit_operation,
+            distinguished_name,
+            modify_ordered,
+            after_dn=distinguished_name,
+            requested_changes=requested_changes,
+            cancelled=cancelled,
+        )
 
     def apply_ldif_records(
         self,
@@ -973,12 +1186,25 @@ class LDAPService:
         with self._connection(cancelled, write_operation=True) as connection:
             for dn in dns:
                 _raise_if_cancelled(cancelled, write=True)
-                try:
-                    deleted = connection.delete(dn)
-                finally:
-                    _log_protocol_request("deleteRequest", connection, dn=dn)
-                if not deleted:
-                    raise self._result_error(connection, f"Unable to delete {dn}")
+
+                def delete(deletion_dn: str = dn) -> None:
+                    try:
+                        deleted = connection.delete(deletion_dn)
+                    finally:
+                        _log_protocol_request(
+                            "deleteRequest", connection, dn=deletion_dn
+                        )
+                    if not deleted:
+                        raise self._result_error(
+                            connection, f"Unable to delete {deletion_dn}"
+                        )
+
+                self._run_audited_write(
+                    "delete",
+                    dn,
+                    delete,
+                    cancelled=cancelled,
+                )
         self._log_operation("delete", started)
 
     def move_entry(
@@ -991,28 +1217,50 @@ class LDAPService:
     ) -> None:
         self._ensure_writable()
         _raise_if_cancelled(cancelled, write=True)
-        started = perf_counter()
-        with self._connection(cancelled, write_operation=True) as connection:
-            _raise_if_cancelled(cancelled, write=True)
-            try:
-                modified_dn = connection.modify_dn(
-                    distinguished_name,
-                    relative_dn,
-                    delete_old_dn=delete_old_rdn,
-                    new_superior=new_superior,
-                )
-            finally:
-                _log_protocol_request(
-                    "modifyDNRequest",
-                    connection,
-                    dn=distinguished_name,
-                    new_rdn=relative_dn,
-                    new_superior=new_superior or "",
-                    delete_old_rdn=delete_old_rdn,
-                )
-            if not modified_dn:
-                raise self._result_error(connection, "Unable to rename/move entry")
-        self._log_operation("modifyDN", started)
+        destination_parent = (
+            new_superior if new_superior is not None else _dn_parent(distinguished_name)
+        )
+        target_dn = (
+            f"{relative_dn},{destination_parent}" if destination_parent else relative_dn
+        )
+
+        def move() -> None:
+            started = perf_counter()
+            with self._connection(cancelled, write_operation=True) as connection:
+                _raise_if_cancelled(cancelled, write=True)
+                try:
+                    modified_dn = connection.modify_dn(
+                        distinguished_name,
+                        relative_dn,
+                        delete_old_dn=delete_old_rdn,
+                        new_superior=new_superior,
+                    )
+                finally:
+                    _log_protocol_request(
+                        "modifyDNRequest",
+                        connection,
+                        dn=distinguished_name,
+                        new_rdn=relative_dn,
+                        new_superior=new_superior or "",
+                        delete_old_rdn=delete_old_rdn,
+                    )
+                if not modified_dn:
+                    raise self._result_error(connection, "Unable to rename/move entry")
+            self._log_operation("modifyDN", started)
+
+        self._run_audited_write(
+            "move",
+            target_dn,
+            move,
+            source_dn=distinguished_name,
+            after_dn=target_dn,
+            requested_changes={
+                "new_rdn": relative_dn,
+                "new_superior": new_superior,
+                "delete_old_rdn": delete_old_rdn,
+            },
+            cancelled=cancelled,
+        )
 
     def change_password(
         self,
@@ -1023,26 +1271,40 @@ class LDAPService:
     ) -> None:
         self._ensure_writable()
         _raise_if_cancelled(cancelled, write=True)
-        started = perf_counter()
-        with self._connection(cancelled, write_operation=True) as connection:
-            _raise_if_cancelled(cancelled, write=True)
-            try:
-                changed = connection.extend.standard.modify_password(
-                    distinguished_name,
-                    new_password,
-                    old_password,
-                )
-            finally:
-                _log_protocol_request(
-                    "passwordModifyRequest",
-                    connection,
-                    dn=distinguished_name,
-                    old_password="<redacted>" if old_password else "",
-                    new_password="<redacted>",
-                )
-            if not changed:
-                raise self._result_error(connection, "LDAP Password Modify operation failed")
-        self._log_operation("passwordModify", started)
+        self._ensure_secure_password_transport(("userPassword",))
+
+        def reset_password() -> None:
+            started = perf_counter()
+            with self._connection(cancelled, write_operation=True) as connection:
+                _raise_if_cancelled(cancelled, write=True)
+                try:
+                    changed = connection.extend.standard.modify_password(
+                        distinguished_name,
+                        new_password,
+                        old_password,
+                    )
+                finally:
+                    _log_protocol_request(
+                        "passwordModifyRequest",
+                        connection,
+                        dn=distinguished_name,
+                        old_password="<redacted>" if old_password else "",
+                        new_password="<redacted>",
+                    )
+                if not changed:
+                    raise self._result_error(
+                        connection, "LDAP Password Modify operation failed"
+                    )
+            self._log_operation("passwordModify", started)
+
+        self._run_audited_write(
+            "password_reset",
+            distinguished_name,
+            reset_password,
+            after_dn=distinguished_name,
+            requested_changes={"userPassword": new_password},
+            cancelled=cancelled,
+        )
 
     @staticmethod
     def _log_operation(operation: str, started: float) -> None:
@@ -1055,3 +1317,12 @@ class LDAPService:
     def _ensure_writable(self) -> None:
         if self.profile.read_only:
             raise LDAPOperationError("This profile is read-only; directory changes are blocked.")
+
+    def _ensure_secure_password_transport(self, attributes: Sequence[str]) -> None:
+        if not _contains_password_attribute(attributes) or self.profile.transport != "plain":
+            return
+        raise LDAPOperationError(
+            "Password changes are blocked over plain LDAP because credentials would be "
+            "sent without encryption; Active Directory may reject them with "
+            "WILL_NOT_PERFORM. Use LDAPS or StartTLS."
+        )
