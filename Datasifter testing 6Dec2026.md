@@ -1,3 +1,8 @@
+No file was actually saved to your computer or drive—the previous response only mentioned a file generator without creating a downloadable file in this session.
+
+You can copy the Markdown below and save it directly as **`datasifter_backlog.md`** in your repository:
+
+```markdown
 # DataSifter Development Backlog
 
 ## Copilot Execution Guardrails (System / Repo Context)
@@ -126,4 +131,9 @@ Before starting any task, apply these architectural rules across the codebase:
   * **Objective:** Build an accessible Help viewer inside DataSifter documenting system workflows, directory rules, and examples.
   * **Acceptance Criteria:** Help content includes searchable/navigable sections covering:
     1. **Core CRUD Walkthroughs:** Searching with wildcards, previewing LDIF diffs, creating, updating (single vs. multi-valued attributes), moving/renaming, and deleting Users, Groups, OUs, and generic objects.
-    2. **Search Scopes & Filters Explained:** Clear comparison of `base`, `one`, and `sub` searches/counts, paging behavior, and
+    2. **Search Scopes & Filters Explained:** Clear comparison of `base`, `one`, and `sub` searches/counts, paging behavior, and wildcard/escaping rules.
+    3. **LDAPS / TLS & Connection Security:** Explicit list of operations requiring encrypted connections (password resets, sensitive writes), SSL certificate options, Read-Only mode, and referral settings.
+    4. **AD vs. Standard LDAP Differences:** Required attributes, group types, account lock/enable flags, and read-only/binary system attributes.
+    5. **Troubleshooting & Error Reference:** How to read surfaced LDAP/AD diagnostic messages and common pitfalls (non-leaf deletes, `Modify DN` vs. `Modify`, `WILL_NOT_PERFORM`).
+
+```
